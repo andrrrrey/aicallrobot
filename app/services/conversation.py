@@ -14,6 +14,7 @@ WebSocket-обработчика ``audio_websocket`` (``app/api/routes.py``). Т
 """
 
 import asyncio
+import re
 import time
 from typing import Awaitable, Callable
 
@@ -23,7 +24,7 @@ from app.core.config import get_settings
 from app.services.audio_pipeline import AudioPipeline
 from app.services import registry
 from app.services.text_normalize import normalize_for_tts, is_number_dictation
-from app.services.script_dialogue_v2 import is_valid_lpr_name
+from app.services.script_dialogue_v2 import is_valid_lpr_name, has_lpr_phone
 
 
 # Сигналы передачи трубки секретарём ЛПР (v1)
@@ -57,6 +58,35 @@ _SILENCE_GIVE_UP = "Похоже, связь прервалась. Я перез
 # разборчивого так и не сказал).
 _WAITING_TURN_QUIET_SEC = 1.0
 _INTERRUPT_REASK = "Извините, повторите, пожалуйста, не расслышала вас."
+
+# Короткие реплики, которые сами по себе — законченный ответ. На них отвечаем
+# сразу. Любой ДРУГОЙ ответ из 1-2 слов («директор…», «у меня…», «Авдеевой…»)
+# часто лишь начало фразы: собеседник делает паузу и продолжает («директор…
+# Авдеевой… её нет»). Ответ на обрывок звучит поверх продолжения — робот
+# «очень много перебивает» (звонок 1000). Такой обрывок придерживаем, пока на
+# линии не наступит тишина (_WAITING_TURN_QUIET_SEC), и склеиваем с продолжением.
+_COMPLETE_SHORT_WORDS: frozenset[str] = frozenset({
+    "да", "нет", "неа", "ага", "угу", "алло", "ало", "алё", "але", "слушаю",
+    "говорите", "конечно", "хорошо", "давайте", "можно", "нельзя", "спасибо",
+    "здравствуйте", "здрасьте", "здрасте", "добрый", "день", "пожалуйста",
+    "нету", "никто", "никогда", "не", "знаю", "верно", "правильно", "записала",
+    "записал", "записали", "записываю", "все", "всё", "ок", "окей", "понятно",
+    "ясно", "до", "свидания", "подождите", "минутку", "секунду", "стоп",
+    "татьяна", "повторите", "что", "кто", "как", "зачем", "почему", "куда",
+    "откуда", "где", "когда", "вы", "вас", "слышу", "слышно", "я", "это",
+    "сейчас", "так", "ну", "отлично", "разумеется", "задавайте", "спрашивайте",
+    "планирую", "планируем", "можете", "интересно",
+})
+
+
+def _is_unfinished_fragment(text: str) -> bool:
+    """Очень короткая реплика, которая, скорее всего, — начало фразы."""
+    if any(ch.isdigit() for ch in text):
+        return False                      # диктовка номера — своя логика
+    words = re.findall(r"[а-яёa-z]+", text.lower())
+    if not words or len(words) > 2:
+        return False
+    return not all(w in _COMPLETE_SHORT_WORDS for w in words)
 
 SendAudio = Callable[[bytes], Awaitable[None]]
 SendEvent = Callable[[dict], Awaitable[None]]
@@ -351,6 +381,16 @@ class ConversationDriver:
                     self._carry_text = f"{self._carry_text} {text}".strip()
                     logger.info(
                         f"Client keeps talking — waiting for the end of phrase: "
+                        f"'{text[:60]}' call_id={self.call_id}"
+                    )
+                    return
+                # Короткий обрывок («директор…») — даём договорить: ответим,
+                # когда на линии станет тихо, или склеим с продолжением.
+                if (not self._carry_text and self.session.algo_version == "v2"
+                        and _is_unfinished_fragment(text)):
+                    self._carry_text = text
+                    logger.info(
+                        f"Short fragment — giving the client time to finish: "
                         f"'{text[:60]}' call_id={self.call_id}"
                     )
                     return
@@ -846,11 +886,13 @@ class ConversationDriver:
         if not status:
             return "", ""
         data = result.get("data") or {}
-        # «Заинтересован» считаем ТОЛЬКО если получили настоящее имя ЛПР
-        # (или дошли до оформления заявки). Иначе это в лучшем случае перезвон:
-        # контакт формально «получен», но выйти на ЛПР по имени не удалось.
+        # «Заинтересован» считаем ТОЛЬКО если получили настоящее имя ЛПР или
+        # его номер телефона (или дошли до оформления заявки). Иначе это в
+        # лучшем случае перезвон: контакт формально «получен», но ни имени, ни
+        # номера ответственного нет.
         if status == "interested" and outcome != "application" \
-                and not is_valid_lpr_name(data.get("name")):
+                and not is_valid_lpr_name(data.get("name")) \
+                and not has_lpr_phone(data):
             status = "callback"
         details = ", ".join(f"{k}={v}" for k, v in data.items()) or "—"
         return status, f"ДАННЫЕ ДВИЖКА: исход={outcome}; {details}"

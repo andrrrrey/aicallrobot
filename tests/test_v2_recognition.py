@@ -768,6 +768,7 @@ def test_absent_name_plus_same_number_closes_immediately():
     st = eng.create_session("allin")
     st.phase = "secretary"
     st.secretary_absent_pending = True
+    st.responsible_absent = True
     text, node = _run(eng._handle_secretary(
         st, "перезвоните по тому же номеру пятнадцатого сентября игорь владимирович"))
     assert node == "callback_same_number", node
@@ -785,6 +786,7 @@ def test_absent_call_this_number_wraps_up_without_asking_number():
     st = eng.create_session("callhere")
     st.phase = "secretary"
     st.secretary_absent_pending = True
+    st.responsible_absent = True
     text, node = _run(eng._handle_secretary(st, "да вот поэтому можете звонить"))
     assert node == "same_number_ask_name", node
     assert text == SCRIPT["secretary_same_number_ask_name"]
@@ -908,6 +910,7 @@ def test_absent_same_number_without_name_still_asks_name():
     st.phase = "secretary"
     st.secretary_name_known = True          # известна лишь должность, не имя
     st.secretary_absent_pending = True
+    st.responsible_absent = True
     text, node = _run(eng._handle_secretary(st, "по этому номеру это его кабинет"))
     assert node == "same_number_ask_name", node
     assert "как зовут" in text.lower()
@@ -1013,6 +1016,9 @@ def test_name_known_only_this_number_asks_time_then_goodbye():
     st.secretary_name_pending_number = True
     st.last_robot_text = SCRIPT["secretary_gave_name"]
     text, node = _run(eng._handle_secretary(st, "нет только этот"))
+    # Сначала — а вдруг он сейчас на месте?
+    assert node == "same_number_onsite", node
+    text, node = _run(eng._handle_secretary(st, "нет его сейчас нет"))
     assert node == "ask_call_time", node
     assert "врем" in text.lower()
     # Ответ про время → прощаемся
@@ -1590,6 +1596,8 @@ def test_counter_question_does_not_end_waiting_for_time():
     st = _secretary_session(eng, "cq")
     _run(eng.process_turn("cq", "антонов александр николаевич"))
     r = _run(eng.process_turn("cq", "по этому телефону этот телефон"))
+    assert r["robot_text"] == SCRIPT["secretary_same_number_onsite"], r
+    r = _run(eng.process_turn("cq", "нет он уехал"))
     assert r["robot_text"] == SCRIPT["secretary_ask_call_time"], r
     r = _run(eng.process_turn("cq", "по какому вопросу вы звоните"))
     assert r["robot_text"].endswith(SCRIPT["secretary_ask_call_time"]), r
@@ -1672,3 +1680,220 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-o", "asyncio_mode=auto", "-v"]))
+
+
+# ── Разбор звонков 16.12 ────────────────────────────────────────────────────────
+
+class _ScriptedGPT:
+    """ИИ-классификатор, отвечающий заранее заданными кодами по очереди."""
+
+    def __init__(self, codes):
+        self.codes = list(codes)
+
+    async def complete(self, *a, **k):
+        return self.codes.pop(0) if self.codes else "unknown"
+
+
+def test_garbage_words_are_not_lpr_names():
+    # «Нибудь», «Кстати», «Правильно» — не имена: звонок без ЛПР не должен
+    # получать «заинтересованы».
+    for junk in ("Нибудь", "Кстати", "Правильно", "Волнуйтесь Сохранила", "Снова"):
+        assert not is_valid_lpr_name(junk), junk
+    for real in ("Надежда", "Ирина Павловна", "Анастасия Сергеевна", "Авдеевой",
+                 "Ларцева", "Владислав", "Сергею", "Тимошенко Денис"):
+        assert is_valid_lpr_name(real), real
+
+
+def test_virtual_assistant_closes_call_as_machine():
+    # Звонок 2314: голосовой помощник оператора — не человек и не ЛПР
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    _secretary_session(eng, "va")
+    r = _run(eng.process_turn(
+        "va", "не волнуйтесь я сохранила ваше сообщение и уже отправляю его "
+              "абоненту что нибудь еще нужно записать"))
+    assert r["node"] == "virtual_assistant", r
+    assert r["phase"] == "closed"
+    out = eng.get_outcome("va")
+    assert out["outcome"] == "machine", out
+    assert not out["data"].get("name")
+
+
+def test_single_junk_word_in_lpr_greeting_is_not_name():
+    # Звонок 1376: «кстати» в ответ на «как могу к вам обращаться?» — не имя
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = eng.create_session("kst")
+    st.phase = "lpr_greeting"
+    st.last_robot_text = SCRIPT["lpr_greeting"]
+    _run(eng._handle_lpr_greeting(st, "кстати"))
+    assert not st.qual_data.get("name")
+
+
+def test_refusal_to_dictate_does_not_trigger_our_number_correction():
+    # Звонок 7007: «нет, сейчас я не могу продиктовать номер телефона» —
+    # правка с НАШИМ номером не должна звучать.
+    from app.services.script_dialogue_v2 import _explicitly_asks_our_number
+
+    class _OurNumberCorrection:
+        async def match(self, user_text, phase):
+            return "Запишите, 8 800 775 96 31, Татьяна. Записали? От кого мне ждать звонка?"
+
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=_OurNumberCorrection())
+    st = _secretary_session(eng, "n7007")
+    _run(eng.process_turn("n7007", "ларцева анастасия сергеевна"))
+    assert st.last_robot_text == SCRIPT["secretary_gave_name"]
+    r = _run(eng.process_turn("n7007", "нет сейчас я не могу продиктовать номер телефона"))
+    assert "восемьсот" not in r["robot_text"].lower(), r
+    assert r["node"] == "how_to_reach", r
+    assert not _explicitly_asks_our_number(
+        "нет сейчас я не могу продиктовать номер телефона", SCRIPT["secretary_gave_name"])
+    assert _explicitly_asks_our_number("продиктуйте ваш номер", SCRIPT["secretary_gave_name"])
+
+
+def test_how_to_reach_mentions_mobile_not_email():
+    text = SCRIPT["secretary_how_to_reach"].lower()
+    assert "почт" not in text
+    assert "сотов" in text and "добавочн" in text
+
+
+def test_leave_your_number_free_word_order_gives_ours():
+    # Звонок 3230: «ну можете вы свой оставить номер телефона, мы позвоним вам»
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = _secretary_session(eng, "n3230")
+    st.secretary_reach_asked = True
+    st.last_robot_text = SCRIPT["secretary_how_to_reach"]
+    text, node = _run(eng._handle_secretary(
+        st, "ну можете вы свой оставить номер телефона мы позвоним вам"))
+    assert node == "ask_our_number", node
+    assert "Восемьсот" in text
+
+
+def test_topic_declined_asks_who_to_talk_to():
+    # Звонок 4444: «По этой теме с вами можно переговорить?» → «нет» →
+    # «Подскажите, с кем тогда могу переговорить по данному вопросу?»
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = eng.create_session("n4444")
+    st.phase = "lpr_main"
+    st.qual_data["name"] = "Надежда"
+    st.last_robot_text = SCRIPT["lpr_confirmed_q"]
+    r = _run(eng.process_turn("n4444", "нет"))
+    assert r["robot_text"] == SCRIPT["lpr_topic_declined"], r
+    assert st.phase == "secretary"
+    assert not st.qual_data.get("name")      # она не ЛПР
+    # Ответ на «с кем переговорить» разбирается как поиск ответственного
+    r = _run(eng.process_turn("n4444", "с директором"))
+    assert r["node"] == "has_responsible", r
+
+
+def test_topic_no_plans_is_not_decline():
+    from app.services.script_dialogue_v2 import _declines_topic
+    assert _declines_topic("нет")
+    assert _declines_topic("нет это не ко мне")
+    assert not _declines_topic("нет не планируем")
+    assert not _declines_topic("да можно")
+
+
+def test_lpr_greeting_retry_is_not_paraphrased_to_who_is_responsible():
+    # Звонки 4444/1376: в приветствии ЛПР «вы отвечаете за электрохозяйство?»
+    # менялось на «кто именно у вас занимается…?» — и в ответ звучало имя.
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = eng.create_session("pg")
+    st.phase = "lpr_greeting"
+    st.last_robot_text = SCRIPT["lpr_greeting"]
+    st.last_question_topic = "responsible"
+    r = _run(eng.process_turn("pg", "алло"))
+    assert "кто именно" not in r["robot_text"].lower(), r
+
+
+def test_wrong_dial_asks_company_then_continues_or_says_bye():
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = _secretary_session(eng, "wd")
+    st.company_name = "Оптика Плюс"
+    r = _run(eng.process_turn("wd", "вы неправильно набрали номер"))
+    assert r["robot_text"] == "Я попала в компанию «Оптика Плюс»?", r
+    r = _run(eng.process_turn("wd", "да"))
+    assert r["robot_text"] == SCRIPT["wrong_number_confirmed"], r
+    assert st.phase == "secretary"
+
+    eng2 = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st2 = _secretary_session(eng2, "wd2")
+    st2.company_name = "Оптика Плюс"
+    _run(eng2.process_turn("wd2", "вы ошиблись номером"))
+    r = _run(eng2.process_turn("wd2", "нет"))
+    assert r["robot_text"] == SCRIPT["wrong_number_bye"], r
+    assert st2.phase == "closed"
+
+
+def test_contractor_year_and_ordinal_month_parsed():
+    # Звонок 1151: «двадцать седьмой год третий месяц» — распознаём срок
+    from app.services.script_dialogue_v2 import _parse_date, _qual_contractor_intent
+    assert _parse_date("двадцать седьмой год третий месяц") == (2027, 3)
+    assert _parse_date("восьмом") == (None, 8)
+    assert _parse_date("пять минут") == (None, None)
+    assert _qual_contractor_intent("двадцать седьмой год третий месяц") == "contractor_later"
+
+
+def test_qualification_question_not_looped():
+    # Звонок 1151: робот «затроил» на «когда выбираете подрядчика?» и уходил в
+    # «плохо слышно, планируете испытания?». Теперь — один переспрос, дальше
+    # идём по заявке.
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = eng.create_session("q1151")
+    st.phase = "qualification"
+    st.qual_step = 2
+    st.last_robot_text = SCRIPT["qual_contractor_when"]
+    r1 = _run(eng.process_turn("q1151", "ну как сказать"))
+    assert r1["robot_text"] != SCRIPT["qual_contractor_when"], r1
+    assert SCRIPT["qual_contractor_when"] in r1["robot_text"], r1
+    assert "планируете испытания" not in r1["robot_text"].lower()
+    r2 = _run(eng.process_turn("q1151", "владислав планирую"))
+    assert r2["robot_text"] == SCRIPT["qual_contract"], r2
+    assert st.qual_step == 3
+
+
+def test_call_this_number_asks_if_responsible_is_there_now():
+    # «Звоните на этот номер» → «А ответственный сейчас на месте? Я могу с ним
+    # переговорить?» — а не «хорошо, перезвоню, до свидания».
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = _secretary_session(eng, "here")
+    r = _run(eng.process_turn("here", "петр иванович"))
+    assert r["robot_text"] == SCRIPT["secretary_gave_name"], r
+    r = _run(eng.process_turn("here", "на этот номер и звоните"))
+    assert r["robot_text"] == SCRIPT["secretary_same_number_onsite"], r
+    r = _run(eng.process_turn("here", "да на месте"))
+    assert r["node"] == "has_responsible", r
+    assert "соедините" in r["robot_text"].lower()
+    # Соединяют — переходим к ЛПР
+    r = _run(eng.process_turn("here", "сейчас соединю"))
+    assert st.phase == "lpr_greeting", r
+
+
+def test_call_this_number_when_absent_known_does_not_ask_onsite():
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=None)
+    st = _secretary_session(eng, "abs")
+    r = _run(eng.process_turn("abs", "директор но его сейчас нет на месте"))
+    assert r["node"] == "not_present", r
+    r = _run(eng.process_turn("abs", "звоните на этот номер"))
+    assert r["robot_text"] != SCRIPT["secretary_same_number_onsite"], r
+
+
+def test_absent_answer_after_three_not_overridden_and_says_when():
+    # Звонок 1000: на «будет после трёх» правка оператора подменяла ответ
+    class _Generic:
+        async def match(self, user_text, phase):
+            return "Данная проверка может прийти в любое время."
+
+    eng = ScriptDialogueV2(_FakeGPT(), corrections=_Generic())
+    st = _secretary_session(eng, "n1000")
+    st.secretary_reach_asked = True
+    st.last_robot_text = SCRIPT["secretary_how_to_reach"]
+    r = _run(eng.process_turn("n1000", "будет после трех"))
+    assert "после трёх" in r["robot_text"], r
+    assert "проверка" not in r["robot_text"].lower()
+
+
+def test_name_questions_also_ask_position():
+    for key in ("lpr_greeting", "secretary_i_am_lpr_topic", "secretary_lpr_is_responsible"):
+        assert "кто вы по должности" in SCRIPT[key], key
+    for key in ("secretary_cant_connect_contact", "secretary_not_present",
+                "secretary_number_ask_name"):
+        assert "по должности" in SCRIPT[key], key

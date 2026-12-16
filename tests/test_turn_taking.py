@@ -95,3 +95,33 @@ def test_watchdog_flushes_waiting_turn_on_quiet_line():
         driver.should_end = True
         assert handled == ["главный инженер"], handled
     asyncio.run(run())
+
+
+def test_short_fragment_waits_for_continuation():
+    # Звонок 1000: «директор» … пауза … «Авдеевой, её нет». Робот не должен
+    # отвечать на обрывок «директор» поверх продолжения.
+    async def run():
+        driver, _, handled = _driver_with_asr(["директор", "авдеевой ее нет"])
+        await driver._process_utterance(b"\x00" * 3200)
+        assert handled == [], "на обрывок из одного слова сразу не отвечаем"
+        await driver._process_utterance(b"\x00" * 3200)
+        assert handled == ["директор авдеевой ее нет"], handled
+    asyncio.run(run())
+
+
+def test_short_complete_answer_is_immediate():
+    async def run():
+        driver, _, handled = _driver_with_asr(["да слушаю"])
+        await driver._process_utterance(b"\x00" * 3200)
+        assert handled == ["да слушаю"], handled
+    asyncio.run(run())
+
+
+def test_short_fragment_answered_after_quiet():
+    async def run():
+        driver, _, handled = _driver_with_asr(["электрик"])
+        await driver._process_utterance(b"\x00" * 3200)
+        assert handled == []
+        await driver._flush_waiting_turn()
+        assert handled == ["электрик"], handled
+    asyncio.run(run())
