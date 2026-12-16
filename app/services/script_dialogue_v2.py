@@ -233,6 +233,10 @@ class V2SessionState:
     secretary_time_pending: bool = False          # прямого номера нет, спросили удобное время звонка
     secretary_leave_our_if_empty: bool = False    # не смогли соединить: если имя/номер не дадут — оставим свой номер
     awaiting_record_number: bool = False          # секретарь даёт номер ответственного — мы запишем и сами наберём
+    responsible_absent: bool = False              # сказали, что ответственного сейчас нет на месте
+    same_number_onsite_pending: bool = False      # «звоните на этот номер» → спросили «он сейчас на месте?»
+    same_number_onsite_asked: bool = False        # этот вопрос уже задавали (второй раз не спрашиваем)
+    wrong_dial_pending: bool = False              # «неправильно набрали» → спросили «я попала в компанию N?»
     # ЛПР
     lpr_greeted: bool = False
     lpr_topic_asked: bool = False
@@ -256,6 +260,7 @@ class V2SessionState:
     qual_platform_details_pending: bool = False  # ждём ответ про ТЗ/сроки КП перед закрытием по площадке
     qual_contractor_later: bool = False    # выбор подрядчика НЕ в ближайшие 2 месяца → вариант 2
     qual_far_close_pending: bool = False   # ждём ответ ЛПР перед финальным «Спасибо. До свидания.»
+    qual_repeats: dict = field(default_factory=dict)  # шаг заявки → сколько раз переспросили
     qual_data: dict = field(default_factory=dict)
     # Диагностика
     unknown_streak: int = 0          # подряд идущих нераспознанных реплик
@@ -369,6 +374,7 @@ _OUTCOME_BY_NODE: dict[str, str] = {
     "callback_same_number": "contact_obtained",
     "boss_email_name": "contact_obtained",
     "answering_machine": "machine",
+    "virtual_assistant": "machine",
     "no_human": "no_human",
     "call_back": "callback_later",
     "dont_need_services": "refused",
@@ -794,7 +800,7 @@ def _is_absence(lower: str) -> bool:
 _QUESTION_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("responsible", (
         "кто у вас отвечает", "кто отвечает", "кто у вас за это отвечает",
-        "за электрохозяйство", "за состояние электросетей", "кто вы по должности",
+        "за электрохозяйство", "за состояние электросетей",
         "есть у вас инженер", "кто у вас за",
     )),
     ("plans", (
@@ -898,6 +904,67 @@ def _is_goodbye(lower: str) -> bool:
     return any(p in lower for p in _GOODBYE_PHRASES)
 
 
+# ── Виртуальный секретарь оператора связи ───────────────────────────────────────
+# «Не волнуйтесь, я сохранила ваше сообщение и уже отправляю его абоненту. Что
+# нибудь ещё нужно записать?» — это голосовой помощник, а не человек (звонок
+# 2314). Робот разговаривал с ним как с секретарём, вытаскивал из его реплик
+# «имя» и ставил звонку «заинтересованы».
+_ASSISTANT_PHRASES: tuple[str, ...] = (
+    "голосовой помощник", "виртуальный помощник", "виртуальный секретарь",
+    "голосовой ассистент", "виртуальный ассистент", "умный секретарь",
+    "я помощник абонента", "помощник абонента", "секретарь абонента",
+    "сохранила ваше сообщение", "сохранил ваше сообщение", "сообщение сохранено",
+    "передам абоненту", "отправляю его абоненту", "отправлю его абоненту",
+    "передам ваше сообщение", "дополнить сообщение", "абонент не может ответить",
+    "абонент сейчас не может", "абонент занят", "что передать абоненту",
+    "что нибудь еще нужно записать", "что нибудь ещё нужно записать",
+    "что-нибудь еще нужно записать", "что-нибудь ещё нужно записать",
+)
+
+
+def _is_virtual_assistant(lower: str) -> bool:
+    """Трубку взял голосовой помощник / виртуальный секретарь оператора."""
+    if any(p in lower for p in _ASSISTANT_PHRASES):
+        return True
+    # «…абоненту…» + «сообщение/записать/передать» — так говорит только робот
+    return "абонент" in lower and any(w in lower for w in (
+        "сообщени", "записать", "запишу", "передам", "передать", "отправляю",
+    ))
+
+
+# ── «Вы неправильно набрали номер» ─────────────────────────────────────────────
+_WRONG_DIAL_PHRASES: tuple[str, ...] = (
+    "неправильно набрали", "не правильно набрали", "неверно набрали",
+    "ошиблись номером", "номером ошиблись", "не туда попали", "не туда звоните",
+    "вы ошиблись", "неправильно звоните", "не правильно звоните",
+    "неправильный номер", "не тот номер", "набрали не тот",
+)
+
+
+def _says_wrong_dial(lower: str) -> bool:
+    """Собеседник говорит, что мы ошиблись номером."""
+    return any(p in lower for p in _WRONG_DIAL_PHRASES)
+
+
+_YES_WORDS: frozenset[str] = frozenset({
+    "да", "верно", "правильно", "угу", "ага", "конечно", "попали", "так",
+    "точно", "именно", "мы",
+})
+_NO_WORDS: frozenset[str] = frozenset({"нет", "неа", "не", "нету", "ошиблись"})
+
+
+def _yes_no(lower: str) -> str:
+    """'yes' / 'no' / '' — короткий ответ да/нет."""
+    words = re.findall(r"[а-яё]+", lower)
+    if not words:
+        return ""
+    if set(words) & _NO_WORDS or "не туда" in lower or "другая" in lower:
+        return "no"
+    if set(words) & _YES_WORDS:
+        return "yes"
+    return ""
+
+
 # ── Просьба перезвонить (не сейчас / позже) ─────────────────────────────────────
 # Детерминированно ловим просьбу перезвонить, чтобы такой ответ никогда не уходил
 # в «Я затрудняюсь ответить на ваш вопрос» из-за промаха ИИ-классификатора.
@@ -936,6 +1003,13 @@ def _callback_when(lower: str) -> str:
     for marker, when in _CALLBACK_WHEN:
         if marker in lower:
             return when
+    # «Будет после трёх», «после 15» (звонок 1000)
+    m = re.search(
+        r"после\s+(\d{1,2}|одного|часа|двух|тр[её]х|четыр[её]х|пяти|шести)(?![а-яё\d])",
+        lower,
+    )
+    if m:
+        return f"после {m.group(1).replace('трех', 'трёх').replace('четырех', 'четырёх')}"
     return ""
 
 
@@ -1014,9 +1088,56 @@ _OUR_CONTACT_MARKERS: tuple[str, ...] = (
 )
 
 
+_OUR_POSSESSIVE = re.compile(r"(?<![а-яё])(ваш|вашего|ваши|ваших|свой|своего|свои|своих)(?![а-яё])")
+
+
 def _asks_our_number(lower: str) -> bool:
     """Просит ли собеседник НАШ номер телефона (а не даёт свой)."""
-    return any(m in lower for m in _OUR_CONTACT_MARKERS)
+    if any(m in lower for m in _OUR_CONTACT_MARKERS):
+        return True
+    # Свободный порядок слов: «можете вы свой оставить номер телефона, мы
+    # позвоним вам» (звонок 3230 — робот на это попрощался).
+    # «Я дам свой номер» — это ИХ номер: «свой» относится к говорящему.
+    # Имя-отчество в той же реплике («от Сергея Евгеньевича, оставляйте свой
+    # контакт») — сначала разбираем имя ответственного.
+    self_ref = (re.search(r"(?<![а-яё])(я|дам|продиктую|скажу|мой|моего)(?![а-яё])", lower)
+                and not re.search(r"(?<![а-яё])ваш", lower)) or _PATRONYMIC_RE.search(lower)
+    if not self_ref and _OUR_POSSESSIVE.search(lower) and any(
+        n in lower for n in ("номер", "телефон", "контакт")
+    ) and any(v in lower for v in (
+        "остав", "дайте", "дать", "продикт", "скажите", "назовите", "напишите",
+    )):
+        return True
+    return any(p in lower for p in (
+        "мы вам перезвоним", "мы перезвоним вам", "мы позвоним вам",
+        "мы вам позвоним", "он вам перезвонит", "она вам перезвонит",
+        "он вам позвонит", "она вам позвонит",
+    ))
+
+
+# Отказ продиктовать СВОЙ номер: «не могу продиктовать номер», «не дам номер».
+_NUMBER_REFUSAL_RE = re.compile(
+    r"не\s+(могу|можем|буду|будем|имею права)?\s*(вам\s+)?(продикт|сказа|дать|дам|назва|назов|давать)"
+)
+
+
+def _explicitly_asks_our_number(lower: str, last_robot: str = "") -> bool:
+    """ЯВНАЯ просьба дать НАШ номер (для правок с диктовкой нашего номера).
+
+    «Нет, сейчас я не могу продиктовать номер телефона» — это ОТКАЗ дать свой
+    номер, а не просьба диктовать наш (звонок 7007: робот в ответ продиктовал
+    наш номер). После нашей просьбы дать их номер принимаем только реплики с
+    «ваш/свой» или «перезвоним вам».
+    """
+    if not _asks_our_number(lower):
+        return False
+    if _NUMBER_REFUSAL_RE.search(lower):
+        return False
+    if _robot_asked_their_number(last_robot) and not (
+        _OUR_POSSESSIVE.search(lower) or "вам" in lower.split()
+    ):
+        return False
+    return True
 
 
 def _guard_contact_code(code: str, user_text: str) -> str:
@@ -1029,6 +1150,7 @@ def _guard_contact_code(code: str, user_text: str) -> str:
     """
     if code == "ask_our_number" and (
         not _asks_our_number(user_text.lower()) or _is_dictating_number(user_text)
+        or _NUMBER_REFUSAL_RE.search(user_text.lower())
     ):
         logger.info(f"[v2] ask_our_number отклонён — номер не просили/диктуют свой: '{user_text[:60]}'")
         return "unknown"
@@ -1166,6 +1288,7 @@ def _robot_asked_their_number(last_robot: str) -> bool:
         "можете продиктовать", "продиктуйте", "прямой номер", "номер ответственн",
         "его прямой номер", "по какому номеру", "номер телефона для связи",
         "по которому с ним связаться", "номер для связи", "по какому номеру вам",
+        "сотовый номер", "прямой сотовый",
     ))
 
 
@@ -1299,6 +1422,25 @@ def _extract_responsible_name(user_text: str) -> str:
     return " ".join(p.capitalize() for p in name_parts[:2])
 
 
+def _extract_role(user_text: str) -> str:
+    """Должность из ответа («Иван Петрович, главный инженер» → «главный инженер»)."""
+    lower = user_text.lower()
+    for role in sorted(_RESPONSIBLE_ROLE_WORDS, key=len, reverse=True):
+        if role in lower and role not in ("ответственн",):
+            m = re.search(r"(главн\w*\s+|старш\w*\s+|технический\s+|зам\w*\s+)?"
+                          + re.escape(role) + r"\w*", lower)
+            if m:
+                return m.group(0).strip()
+    return ""
+
+
+def _save_role(state: "V2SessionState", user_text: str) -> None:
+    """Запоминаем должность ответственного, если её назвали."""
+    role = _extract_role(user_text)
+    if role:
+        state.qual_data["role"] = role
+
+
 # Основы слов-должностей: это НЕ имена. «Передам директору», «спросите у
 # инженера» — роль, а не имя ЛПР (для квалификации «заинтересован» не годится).
 # Сюда же прилагательные-квалификаторы должности («главный энергетик»,
@@ -1323,7 +1465,11 @@ def is_valid_lpr_name(name: str | None) -> bool:
 
     Используется для квалификации «заинтересован»: считаем клиента таковым только
     если получили НАСТОЯЩЕЕ имя ответственного. Каждое слово — буквенное, длиной
-    от 3 букв, не служебное, не число, не время и не название должности.
+    от 3 букв, не служебное, не число, не время и не название должности. И хотя
+    бы одно слово — действительно имя: известное имя, отчество или фамилия.
+    Без этой проверки «именем» становилось любое слово: «Нибудь» (из «что-нибудь
+    ещё записать?» виртуального секретаря), «Кстати», «Правильно» — и звонок без
+    ЛПР получал статус «заинтересованы».
     """
     if not name:
         return False
@@ -1332,11 +1478,100 @@ def is_valid_lpr_name(name: str | None) -> bool:
         return False
     for w in words:
         if len(w) < 3 or w in _NAME_STOPWORDS or w in _NOT_A_NAME \
-                or w in _NUMBER_WORDS or w in _TIME_ABSENCE_WORDS:
+                or w in _NUMBER_WORDS or w in _TIME_ABSENCE_WORDS \
+                or w in _NOT_NAME_WORDS:
             return False
         if any(w.startswith(s) for s in _ROLE_NAME_STEMS):
             return False
-    return True
+    return any(_is_name_word(w) for w in words)
+
+
+def has_lpr_phone(data: dict | None) -> bool:
+    """Получили ли номер телефона ответственного (не наш, не обрывок)."""
+    phone = re.sub(r"\D", "", str((data or {}).get("phone") or ""))
+    return len(phone) >= _FULL_PHONE_DIGITS and not _is_our_number(phone)
+
+
+# ── Словарь имён ────────────────────────────────────────────────────────────────
+# Распространённые русские имена (именительный падеж). Косвенные падежи
+# («Ирины», «Сергею») получаем отбрасыванием окончания — см. _is_first_name.
+_FIRST_NAMES: frozenset[str] = frozenset("""
+александр алексей анатолий андрей антон аркадий арсений артём артем артур
+богдан борис вадим валентин валерий василий виктор виталий владимир владислав
+всеволод вячеслав габриэль геннадий георгий герман глеб григорий давид даниил
+данил денис дмитрий евгений егор емельян ефим захар иван игнат игорь илья
+иннокентий иосиф кирилл константин лев леонид макар максим марат марк матвей
+михаил назар никита николай олег павел пётр петр платон прохор радик ренат
+роберт родион роман руслан рустам савелий семён семен сергей станислав степан
+тагир тамерлан тарас тимофей тимур фёдор федор филипп эдуард эльдар юлиан юрий
+яков ян ярослав азат айдар ильдар ильнур ринат рамиль ахмед магомед мурат
+александра алёна алена алина алиса алла анастасия ангелина анжелика анна
+антонина валентина валерия варвара вера вероника виктория галина дарья диана
+дина ева евгения екатерина елена елизавета жанна зинаида зоя инга инна ирина
+карина кира кристина ксения лариса лидия лилия любовь людмила маргарита марина
+мария марьям милана надежда наталья наталия нина нелли оксана олеся ольга
+полина раиса регина римма роза светлана снежана софья софия станислава тамара
+татьяна ульяна фаина эвелина элеонора эльвира эльмира юлия яна ярослава гульнара
+альбина айгуль лейла лиана таисия василиса злата есения виолетта саша
+""".split())
+
+# Окончания косвенных падежей имён: «Ирины», «Сергею», «Еленой», «Павлом».
+_NAME_CASE_ENDINGS: tuple[str, ...] = (
+    "ой", "ою", "ей", "ем", "ом", "ы", "и", "е", "у", "ю", "а", "я",
+)
+
+# Фамилии: «Иванов/Иванова/Ивановой», «Ларцева», «Авдеевой», «Петровский»,
+# «Тимошенко». Только достаточно длинные слова — «снова», «слова» отсекаем.
+_SURNAME_RE = re.compile(
+    r"[а-яё]{2,}(ов|ев|ёв|ин|ын)(а|ой|ым|у|е|ы)?"
+    r"|[а-яё]{3,}(ский|ская|ской|скую|цкий|цкая|цкой|енко)"
+)
+# Обычные слова с «фамильными» окончаниями (не имена).
+_NOT_NAME_WORDS: frozenset[str] = frozenset({
+    "снова", "слова", "голова", "основа", "основе", "готова", "готовы", "готов",
+    "машина", "машины", "причина", "причине", "мужчина", "женщина", "картина",
+    "середина", "половина", "половину", "глубина", "вершина", "магазин",
+    "магазина", "один", "одна", "своего", "своей", "его", "кого", "нужно",
+    "правильно", "кстати", "нибудь", "либо", "конечно", "понятно", "хорошо",
+    "отлично", "спасибо", "пожалуйста", "наверное", "абонент", "абоненту",
+    "абонента", "сообщение", "передам", "автоответчик", "секретарь", "помощник",
+    "ассистент", "интеллект", "электрик", "электрика", "здравствуйте", "алло",
+    "слушаю", "говорите", "добрый", "день", "минуту", "секунду", "никого",
+    "никто", "ничего", "сейчас", "тогда", "потом", "почему", "зачем", "какой",
+    "какая", "какие", "этого", "этой", "этим", "такого", "такой", "всего",
+    "всё", "все", "вообще", "поэтому", "просто", "только", "можно", "нельзя",
+    "владеет", "звонок", "звонка", "звоните", "номер", "номера", "телефон",
+    "телефона", "сотовый", "добавочный", "почта", "почту", "москва", "москвы",
+    "новосибирске", "новосибирск", "городе", "офисе", "школа", "школы",
+    "искусств", "оптика", "ресторан", "управляющая", "управляющий",
+})
+
+
+def _is_first_name(w: str) -> bool:
+    if w in _FIRST_NAMES:
+        return True
+    for end in _NAME_CASE_ENDINGS:
+        if w.endswith(end) and len(w) - len(end) >= 2:
+            stem = w[: -len(end)]
+            # «Ирины» → «ирин»+«а»; «Сергею» → «серге»+«й»; «Павлом» → «павел»
+            if stem + "а" in _FIRST_NAMES or stem + "я" in _FIRST_NAMES \
+                    or stem in _FIRST_NAMES or stem + "й" in _FIRST_NAMES \
+                    or stem + "ия" in _FIRST_NAMES:
+                return True
+            if stem.endswith("л") and stem[:-1] + "ел" in _FIRST_NAMES:
+                return True
+    return False
+
+
+def _is_name_word(w: str) -> bool:
+    """Слово — имя, отчество или фамилия (а не произвольное слово)."""
+    if w in _NOT_NAME_WORDS or len(w) < 3:
+        return False
+    if _is_first_name(w):
+        return True
+    if _PATRONYMIC_RE.fullmatch(w):
+        return True
+    return len(w) >= 5 and bool(_SURNAME_RE.fullmatch(w))
 
 
 def _looks_like_name(user_text: str) -> bool:
@@ -1348,8 +1583,11 @@ def _looks_like_name(user_text: str) -> bool:
     if "зовут" in lower or "величают" in lower:
         return True
     words = re.findall(r"[а-яёa-z]+", lower)
+    # Одиночное слово — только если это действительно имя/фамилия: «Кстати»,
+    # «Правильно» раньше принимались за имя и звонок считался «заинтересованным».
     if len(words) == 1 and len(words[0]) >= 3 and words[0] not in _NOT_A_NAME \
-            and not any(words[0].startswith(r) for r in _ROLE_NAME_STEMS):
+            and not any(words[0].startswith(r) for r in _ROLE_NAME_STEMS) \
+            and _is_name_word(words[0]):
         return True
     return False
 
@@ -1379,7 +1617,8 @@ def _looks_like_person_name(user_text: str) -> bool:
     if (len(words) == 1 and len(words[0]) >= 3
             and words[0] not in _NOT_A_NAME
             and words[0] not in _TIME_ABSENCE_WORDS
-            and not any(words[0].startswith(r) for r in _ROLE_NAME_STEMS)):
+            and not any(words[0].startswith(r) for r in _ROLE_NAME_STEMS)
+            and _is_name_word(words[0])):
         return True
     return False
 
@@ -1645,6 +1884,11 @@ def _qual_step1_intent(lower: str) -> str | None:
         return "far_date"
     if any(p in lower for p in _QUAL_MONTHS) or any(p in lower for p in _QUAL_NEAR_TERM):
         return "gave_month"
+    year, month = _parse_date(lower)
+    if year is not None and year > datetime.datetime.now().year and month is None:
+        return "far_date"
+    if month is not None or year is not None:
+        return "gave_month"
     return None
 
 
@@ -1662,6 +1906,12 @@ _QUAL_CONTRACTOR_LATER: tuple[str, ...] = (
 
 def _qual_contractor_intent(lower: str) -> str | None:
     """Детерминированно определяет код для шага 2 (когда выбирают подрядчика)."""
+    year, month = _parse_date(lower)
+    if year is not None:
+        months = _months_until_named(lower)
+        return "contractor_now" if months is not None and months <= 2 else "contractor_later"
+    if month is not None and not any(p in lower for p in _QUAL_CONTRACTOR_NOW):
+        return "contractor_later"
     if any(p in lower for p in _QUAL_CONTRACTOR_LATER):
         return "contractor_later"
     if any(p in lower for p in _QUAL_CONTRACTOR_NOW):
@@ -1680,17 +1930,91 @@ _MONTH_TO_NUM: tuple[tuple[str, int], ...] = (
 )
 
 
-def _months_until_named(lower: str) -> int | None:
-    """Сколько месяцев до названного месяца от текущего (0..11), либо None."""
-    target = None
+# Порядковые числительные: «третий месяц», «в восьмом», «двадцать седьмой год»
+_ORDINAL_STEMS: tuple[tuple[str, int], ...] = (
+    ("одиннадцат", 11), ("двенадцат", 12), ("перв", 1), ("втор", 2), ("трет", 3),
+    ("четвёрт", 4), ("четверт", 4), ("пят", 5), ("шест", 6), ("седьм", 7),
+    ("восьм", 8), ("девят", 9), ("десят", 10),
+)
+
+
+_ORDINAL_ENDINGS: tuple[str, ...] = (
+    "ый", "ой", "ий", "ом", "ого", "ая", "ую", "ое", "ем", "ей", "его", "ые", "ья", "ье",
+)
+
+
+def _ordinal_value(word: str) -> int | None:
+    """Значение порядкового числительного («третьем» → 3), но не количественного
+    («пять», «шесть», «девять» — это не месяц)."""
+    if not word.endswith(_ORDINAL_ENDINGS):
+        return None
+    for stem, num in _ORDINAL_STEMS:
+        if word.startswith(stem) and len(word) <= len(stem) + 3:
+            return num
+    return None
+
+
+def _parse_date(lower: str) -> tuple[int | None, int | None]:
+    """(год, месяц) из ответа про сроки, если их назвали.
+
+    «двадцать седьмой год третий месяц» → (2027, 3); «в марте» → (None, 3);
+    «в 2027 году» → (2027, None); «восьмом» (на «в каком месяце?») → (None, 8).
+    Раньше такие ответы не распознавались, и робот по кругу переспрашивал
+    «когда выбираете подрядчика?» (звонок 1151).
+    """
+    tokens = re.findall(r"\d+|[а-яё]+", lower)
+    year: int | None = None
+    used: set[int] = set()
+    for i, t in enumerate(tokens):
+        if t.isdigit():
+            n = int(t)
+            if 2024 <= n <= 2040:
+                year, used = n, {i}
+                break
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if 24 <= n <= 40 and (nxt.startswith("год") or nxt in ("й", "м", "ом")):
+                year, used = 2000 + n, {i}
+                break
+        if t == "двадцать" and i + 1 < len(tokens):
+            o = _ordinal_value(tokens[i + 1])
+            if o is not None:
+                year, used = 2020 + o, {i, i + 1}
+                break
+            if tokens[i + 1].startswith("год"):
+                year, used = 2020, {i}
+                break
+    month: int | None = None
     for stem, num in _MONTH_TO_NUM:
         if stem in lower:
-            target = num
+            month = num
             break
-    if target is None:
+    if month is None:
+        words = [t for j, t in enumerate(tokens) if j not in used and not t.isdigit()]
+        short = len(words) <= 3
+        if ("месяц" in lower or short) and "числ" not in lower:
+            for w in words:
+                o = _ordinal_value(w)
+                if o is not None:
+                    month = o
+                    break
+    return year, month
+
+
+def _months_until_named(lower: str) -> int | None:
+    """Сколько месяцев до названного срока от текущего месяца, либо None.
+
+    Только месяц — 0..11 (ближайший такой месяц); с годом — точная разница.
+    """
+    year, month = _parse_date(lower)
+    if year is None and month is None:
         return None
-    now = datetime.datetime.now().month
-    return (target - now) % 12
+    now = datetime.datetime.now()
+    if year is None:
+        return (month - now.month) % 12
+    if month is None:
+        # Назван только год: этот год — «скоро», следующий и дальше — далеко
+        return (year - now.year) * 12 if year > now.year else 0
+    return max((year - now.year) * 12 + (month - now.month), 0)
 
 
 # Явное отрицание планов — это не срок работ
@@ -1844,6 +2168,28 @@ _TOPIC_AFFIRM: frozenset[str] = frozenset({
 })
 
 
+def _robot_asked_topic(last_robot: str) -> bool:
+    """Робот спросил «по этой/данной теме с вами можно переговорить?»."""
+    return "с вами можно переговорить" in (last_robot or "").lower()
+
+
+def _declines_topic(lower: str) -> bool:
+    """«Нет» / «не со мной» на вопрос, можно ли говорить с ним по теме.
+
+    «Нет, не планируем» — это ответ ЛПР про планы, а не отказ говорить.
+    """
+    words = re.findall(r"[а-яё]+", lower)
+    if not words or set(words) & (_TOPIC_AFFIRM - {"да"}):
+        return False
+    if any(w in lower for w in ("план", "провод", "работ", "делал", "испытан", "срок")):
+        return False
+    if _says_not_responsible(lower) or any(p in lower for p in (
+        "не со мной", "не я", "не мне", "не ко мне", "не по мне", "со мной нельзя",
+    )):
+        return True
+    return len(words) <= 4 and bool(set(words) & {"нет", "неа", "нельзя", "нету"})
+
+
 def _format_history(exchanges: list) -> str:
     """Форматирует список обменов в читаемый текст для промпта."""
     if not exchanges:
@@ -1957,7 +2303,20 @@ class ScriptDialogueV2:
                         "number_captured", "number_ask_name", "repeat_our_number",
                         # «Перезвоните завтра» — узнаём имя, правка «буду ждать
                         # звонка, до свидания» тут неуместна; добавочный — тоже
-                        "call_back", "ask_extension", "extension_saved")
+                        "call_back", "ask_extension", "extension_saved",
+                        # Ответ на НАШ уточняющий вопрос (имя, номер, когда
+                        # будет, как связаться) — не возражение: правка тут
+                        # подменяла ответ чужой репликой (звонок 1000: на «будет
+                        # после трёх» — «данная проверка может прийти в любое время…»)
+                        "reach_answer", "callback_thanks", "callback_from",
+                        "how_to_reach", "ask_call_time", "gave_name", "gave_number",
+                        "not_present", "press_connect", "absent_ask_name_phone", "absent_when",
+                        "absent_close", "same_number_ask_name", "callback_same_number",
+                        "same_number_onsite", "topic_declined",
+                        "wrong_number_check", "wrong_number_confirmed",
+                        "wrong_number_bye", "virtual_assistant", "lpr_wrong_person")
+            # Шаги заявки («→») — движение по сценарию, а не ответ на возражение
+            or "→" in node
             or state.secretary_collecting_number
             or _is_dictating_number(user_text)
             # «Вы куда звоните?» — отвечаем названием компании из базы; правка
@@ -1973,7 +2332,7 @@ class ScriptDialogueV2:
             # возможности соединить» — не просьба: там номер надо ЗАПИСАТЬ, а не
             # диктовать свой.
             if override and _mentions_our_number(override) and (
-                not _asks_our_number(user_text.lower())
+                not _explicitly_asks_our_number(user_text.lower(), state.last_robot_text)
                 or _offers_their_number(user_text.lower())
             ):
                 logger.info(
@@ -2072,6 +2431,32 @@ class ScriptDialogueV2:
         if _is_goodbye(lower):
             state.phase = "closed"
             return SCRIPT["farewell"], "farewell"
+
+        # Голосовой помощник / виртуальный секретарь оператора («я сохранила ваше
+        # сообщение и отправлю абоненту») — это не человек: оставляем короткое
+        # сообщение с нашим номером и завершаем звонок (исход — автоответчик).
+        if _is_virtual_assistant(lower):
+            state.phase = "closed"
+            return SCRIPT["virtual_assistant_message"], "virtual_assistant"
+
+        # Ждём ответ на «Я попала в компанию N?» (после «неправильно набрали»)
+        if state.wrong_dial_pending:
+            state.wrong_dial_pending = False
+            answer = _yes_no(lower)
+            if answer == "no" or _says_wrong_dial(lower):
+                state.phase = "closed"
+                return SCRIPT["wrong_number_bye"], "wrong_number_bye"
+            if answer == "yes":
+                return self._after_wrong_dial_confirmed(state)
+            # Иной ответ («а вам кто нужен?») — разбираем обычным порядком
+
+        # «Вы неправильно набрали номер» — уточняем, куда попали
+        if _says_wrong_dial(lower):
+            state.wrong_dial_pending = True
+            company = (state.company_name or "").strip()
+            if company:
+                return f"Я попала в компанию «{company}»?", "wrong_number_check"
+            return SCRIPT["wrong_number_check"], "wrong_number_check"
 
         # Фаза рукопожатия: проверяем, что трубку взял живой человек, а не IVR /
         # автоответчик. Скрипт запускаем только после человеческого отклика.
@@ -2200,6 +2585,16 @@ class ScriptDialogueV2:
         state.phase = "closed"
         return "", "no_human"
 
+    def _after_wrong_dial_confirmed(self, state: V2SessionState) -> tuple[str, str]:
+        """Подтвердили, что мы попали в нужную компанию — идём по скрипту."""
+        if state.phase == "handshake" or not state.secretary_greeted:
+            return self._begin_script(state)
+        state.phase = "secretary"
+        state.lpr_greeted = False
+        state.lpr_topic_asked = False
+        state.lpr_topic_q_pending = False
+        return SCRIPT["wrong_number_confirmed"], "wrong_number_confirmed"
+
     def _begin_script(self, state: V2SessionState) -> tuple[str, str]:
         """Живой человек подтверждён — переходим к скрипту продаж (фаза секретаря)."""
         state.phase = "secretary"
@@ -2233,14 +2628,26 @@ class ScriptDialogueV2:
         # «Телефон скажите свой», «оставьте ваш номер» — явная просьба НАШЕГО
         # номера (с «ваш/свой»): диктуем его медленно, в какой бы ветке ни стоял
         # разговор, и не дожидаясь ИИ-классификатора.
-        if _asks_our_number(lower) and re.search(
-            r"(?<![а-яё])(ваш|вашего|ваши|свой|своего|свои)(?![а-яё])", lower
+        if _explicitly_asks_our_number(lower, state.last_robot_text) and (
+            _OUR_POSSESSIVE.search(lower) or "вам" in lower.split()
         ) and not _is_dictating_number(user_text):
             state.secretary_collecting_number = False
             state.secretary_absent_pending = False
             state.secretary_name_pending_number = False
             state.awaiting_callback_name = True
             return SCRIPT["secretary_give_our_number"], "ask_our_number"
+
+        # Ответственного нет на месте — запоминаем: тогда на «звоните на этот
+        # номер» не спрашиваем «а он сейчас на месте?»
+        if any(p in lower for p in _ABSENCE_PHRASES if p != "нету"):
+            state.responsible_absent = True
+
+        # Спросили «А ответственный сейчас на месте? Я могу с ним переговорить?»
+        if state.same_number_onsite_pending:
+            state.same_number_onsite_pending = False
+            reply = self._on_onsite_answer(state, lower)
+            if reply:
+                return reply
 
         # Спросили «какой добавочный?» — записываем цифры и завершаем
         if state.secretary_ext_pending:
@@ -2285,6 +2692,13 @@ class ScriptDialogueV2:
 
         if state.secretary_reach_asked and not counter_q:
             state.secretary_reach_asked = False
+            if _says_call_here(lower):
+                reply = self._on_call_here(state)
+                if reply:
+                    return reply
+            when = _callback_when(lower)
+            if when:
+                return f"Хорошо, перезвоню {when}. Спасибо, всего доброго!", "reach_answer"
             return SCRIPT["secretary_callback_thanks"], "reach_answer"
 
         # Контекст: номер записан, мы спросили имя ответственного — принимаем
@@ -2292,8 +2706,9 @@ class ScriptDialogueV2:
         if state.secretary_number_ask_name and not counter_q:
             state.secretary_number_ask_name = False
             nm = _extract_responsible_name(user_text)
-            if nm:
+            if is_valid_lpr_name(nm):
                 state.qual_data["name"] = nm
+            _save_role(state, user_text)
             state.phase = "closed"
             return SCRIPT["secretary_number_saved"], "gave_number"
 
@@ -2378,6 +2793,9 @@ class ScriptDialogueV2:
             ))
             if only_this:
                 state.contact_same_number = True
+                reply = self._on_call_here(state)
+                if reply:
+                    return reply
             if only_this and state.qual_data.get("name"):
                 state.secretary_time_pending = True
                 return SCRIPT["secretary_ask_call_time"], "ask_call_time"
@@ -2409,14 +2827,35 @@ class ScriptDialogueV2:
             name_here = _looks_like_person_name(user_text)
             if name_here:
                 nm = _extract_responsible_name(user_text)
-                if nm:
+                if is_valid_lpr_name(nm):
                     state.qual_data["name"] = nm
                 state.secretary_name_known = True
+            _save_role(state, user_text)
             # «Имя есть» = мы реально записали ИМЯ (а не просто знаем должность):
             # secretary_name_known ставится и когда известна лишь должность, и
             # тогда «звоните на этот же номер» закрывал разговор, так и не узнав
             # имени. Ориентируемся только на фактически извлечённое имя.
             have_name = bool(state.qual_data.get("name"))
+
+            # «Вам зачем?» — объясняем, зачем нужен ответственный (а не
+            # «соедините меня с ним» в ответ на вопрос)
+            words_here = re.findall(r"[а-яё]+", lower)
+            if not name_here and len(words_here) <= 5 and (
+                "зачем" in words_here or "для чего" in lower
+            ):
+                return SCRIPT["secretary_why_need_person"], "why_need_person"
+            # «Будет после трёх» / «завтра будет» — запоминаем, когда звонить,
+            # и узнаём недостающее (имя → номер), а не переспрашиваем всё сразу
+            when = _callback_when(lower)
+            if when and not name_here and not _is_dictating_number(user_text) \
+                    and not _says_call_here(lower):
+                state.qual_data["callback_when"] = when
+                state.responsible_absent = True
+                if have_name:
+                    state.secretary_absent_pending = False
+                    state.secretary_name_pending_number = True
+                    return (f"Хорошо, перезвоню {when}. {SCRIPT['secretary_gave_name']}",
+                            "absent_when")
 
             # Ждали только имя (после «звоните на этот же номер») → закрываем
             if state.secretary_absent_wrapup:
@@ -2431,6 +2870,9 @@ class ScriptDialogueV2:
             # Если имя уже знаем — всё нужное получили, прощаемся. Иначе просим
             # только имя (прямой номер повторно НЕ просим).
             if _says_call_here(lower):
+                reply = self._on_call_here(state)
+                if reply:
+                    return reply
                 state.contact_same_number = True
                 state.secretary_absent_pending = False
                 if have_name:
@@ -2491,6 +2933,16 @@ class ScriptDialogueV2:
         if _is_bare_number_echo(lower) and _robot_asked_their_number(state.last_robot_text):
             return SCRIPT["await_their_number"], "await_their_number"
 
+        # Просили прямой номер ответственного, а в ответ «звоните на этот» —
+        # вдруг ответственный прямо сейчас на месте: просим переговорить.
+        if _says_call_here(lower) and (
+            _robot_asked_their_number(state.last_robot_text)
+            or _robot_asked_to_connect(state.last_robot_text)
+        ):
+            reply = self._on_call_here(state)
+            if reply:
+                return reply
+
         # Приоритетная проверка сигналов передачи трубки (без вызова ИИ).
         # ВАЖНО: исключаем отрицания — «не соединяем», «не переведу», «не переключаем»
         # содержат подстроки сигналов передачи, но означают ОТКАЗ соединять.
@@ -2529,7 +2981,15 @@ class ScriptDialogueV2:
         # приветствия не слышал (перед ним играло голосовое меню или трубку
         # передали). Поэтому представляемся заново — иначе собеседник слышит
         # «звоню по обязательным проверкам…» и не понимает даже, кто звонит.
-        if not negated_connect and (
+        # «Алло, да, электрик» / «алло, Ларцева Анастасия Сергеевна» — в реплике
+        # кроме отклика есть ответ (должность, имя, «его нет»): это не пустое «алло».
+        has_answer = (
+            any(r in lower for r in _RESPONSIBLE_ROLE_WORDS)
+            or _mentions_role_asr(lower, state.last_robot_text)
+            or bool(_PATRONYMIC_RE.search(lower))
+            or any(p in lower for p in _ABSENCE_PHRASES if p != "нету")
+        )
+        if not negated_connect and not has_answer and (
             _matches_signal(lower, LPR_PICKUP_SIGNALS)
             or _is_pickup_greeting(lower)
             or _is_company_greeting(lower)
@@ -2574,7 +3034,8 @@ class ScriptDialogueV2:
             # Если собеседник назвал имя в той же реплике («Я отвечаю, Иван
             # Иванович») — не переспрашиваем имя, сразу переходим к теме
             name = _extract_responsible_name(user_text)
-            if name:
+            if is_valid_lpr_name(name):
+                state.qual_data["name"] = name
                 state.phase = "lpr_main"
                 state.lpr_topic_asked = True
                 state.lpr_topic_q_pending = True
@@ -2610,7 +3071,7 @@ class ScriptDialogueV2:
             return SCRIPT["secretary_boss_need_responsible"], "boss_need_responsible"
 
         # boss_no_connect шаг 3: ждали контакт. Дали номер → закрываем,
-        # иначе (отказ передать) — просим прямую почту и имя ответственного
+        # иначе (отказ передать) — просим прямой сотовый и имя ответственного
         if state.secretary_boss_contact_asked:
             state.secretary_boss_contact_asked = False
             if any(ch.isdigit() for ch in user_text):
@@ -2709,6 +3170,11 @@ class ScriptDialogueV2:
         if _is_absence(lower) and (state.secretary_name_known or asked_to_connect
                                    or names_role):
             state.secretary_name_known = True
+            # «Директор Авдеева, её нет» — имя в той же реплике
+            nm = _extract_responsible_name(user_text)
+            if is_valid_lpr_name(nm):
+                state.qual_data["name"] = nm
+            _save_role(state, user_text)
             return SCRIPT["secretary_not_present"], "not_present"
 
         # «У нас отвечает инженер», «есть энергетик» — ответственный есть.
@@ -2720,7 +3186,8 @@ class ScriptDialogueV2:
             # Короткий ответ-должность на «кто отвечает?»: «руководитель»,
             # «директор» (а не «директор сказал не соединять»)
             or (len(re.findall(r"[а-яё]+", lower)) <= 3
-                and "электрохозяйств" in state.last_robot_text.lower()
+                and ("электрохозяйств" in state.last_robot_text.lower()
+                     or "с кем тогда могу переговорить" in state.last_robot_text.lower())
                 and any(r in lower for r in _RESPONSIBLE_ROLE_WORDS))
         ):
             # Должность уже называли и соединить мы уже просили — второй раз
@@ -3077,8 +3544,87 @@ class ScriptDialogueV2:
             return SCRIPT["secretary_call_back_get_phone"], "call_back"
         state.secretary_absent_pending = True
         if opener:
-            return f"{opener} Подскажите, как зовут ответственного?", "call_back"
+            return (
+                f"{opener} Подскажите, как зовут ответственного и кто он по должности?",
+                "call_back",
+            )
         return SCRIPT["secretary_call_back"], "call_back"
+
+    def _on_call_here(self, state: V2SessionState) -> tuple[str, str] | None:
+        """«Звоните на этот номер» — номер тот же, по которому мы звоним.
+
+        Прощаться («хорошо, перезвоню») рано: ответственный, возможно, прямо
+        сейчас на месте. Спрашиваем «А ответственный сейчас на месте? Я могу с
+        ним переговорить?». Если уже знаем, что его нет, или уже спрашивали —
+        возвращаем None, и работает обычная ветка (имя / удобное время).
+        """
+        state.contact_same_number = True
+        if state.responsible_absent or state.same_number_onsite_asked:
+            return None
+        state.same_number_onsite_asked = True
+        state.same_number_onsite_pending = True
+        state.secretary_name_pending_number = False
+        state.secretary_absent_pending = False
+        state.secretary_absent_wrapup = False
+        state.secretary_reach_asked = False
+        state.secretary_time_pending = False
+        state.secretary_leave_our_if_empty = False
+        return SCRIPT["secretary_same_number_onsite"], "same_number_onsite"
+
+    def _on_onsite_answer(self, state: V2SessionState, lower: str) -> tuple[str, str] | None:
+        """Ответ на «А ответственный сейчас на месте? Я могу с ним переговорить?»."""
+        negated_connect = any(n in lower for n in ("не соедин", "не перевед", "не переключ"))
+        if not negated_connect and (
+            any(sig in lower for sig in TRANSFER_SIGNALS) or _is_hold_request(lower)
+        ):
+            return self._do_transfer(state, "transfer_signal")
+        if _says_i_am_responsible(lower):
+            return None          # «это я» — разберёт обычная ветка «я ответственный»
+        if _is_absence(lower) or _yes_no(lower) == "no" or negated_connect \
+                or _is_callback_request(lower):
+            state.responsible_absent = True
+            if _is_callback_request(lower):
+                return self._do_call_back(state, lower)
+            if state.qual_data.get("name"):
+                state.secretary_time_pending = True
+                return SCRIPT["secretary_ask_call_time"], "ask_call_time"
+            state.secretary_absent_pending = True
+            state.secretary_absent_wrapup = True
+            return SCRIPT["secretary_same_number_ask_name"], "same_number_ask_name"
+        if _yes_no(lower) == "yes" or "на месте" in lower:
+            state.secretary_name_known = True
+            return SCRIPT["secretary_connect_responsible"], "has_responsible"
+        return None
+
+    def _wrong_person(self, state: V2SessionState) -> tuple[str, str]:
+        """Не тот человек: спрашиваем имя и номер ответственного.
+
+        Возвращаемся в фазу секретаря — там разбираются имя, номер, «звоните
+        на этот номер» и т.п. Раньше фаза оставалась «приветствие ЛПР», и ответ
+        («кстати», «зачем вам») разбирался как ответ ЛПР.
+        """
+        state.phase = "secretary"
+        state.lpr_greeted = False
+        state.lpr_topic_asked = False
+        state.lpr_topic_q_pending = False
+        state.secretary_absent_pending = True
+        state.secretary_leave_our_if_empty = True
+        return SCRIPT["lpr_wrong_person"], "lpr_wrong_person"
+
+    def _topic_declined(self, state: V2SessionState) -> tuple[str, str]:
+        """Собеседник отказался говорить по теме — ищем, с кем можно.
+
+        Имя этого собеседника — не имя ЛПР (он сказал, что вопрос не к нему),
+        поэтому его не считаем контактом ответственного.
+        """
+        state.phase = "secretary"
+        state.lpr_greeted = False
+        state.lpr_topic_asked = False
+        state.lpr_topic_q_pending = False
+        state.secretary_name_known = False
+        state.qual_data.pop("name", None)
+        state.qual_data.pop("role", None)
+        return SCRIPT["lpr_topic_declined"], "topic_declined"
 
     def _back_to_search(self, state: V2SessionState) -> tuple[str, str]:
         """Собеседник — не тот человек: возвращаемся к поиску ответственного.
@@ -3141,6 +3687,17 @@ class ScriptDialogueV2:
         # «А вы кто?» — представляемся заново (единственный повод).
         if _asks_who_are_you(lower):
             return SCRIPT["who_are_you_lpr"], "who_are_you"
+
+        # «По этой теме с вами можно переговорить?» → «нет»
+        if _robot_asked_topic(state.last_robot_text) and _declines_topic(lower):
+            return self._topic_declined(state)
+
+        # «Вам зачем?» / «А зачем вам?» — коротко объясняем, зачем нужен
+        # ответственный (раньше уходило в «это немного не по теме», звонок 1376).
+        words = re.findall(r"[а-яё]+", lower)
+        if len(words) <= 4 and any(w in lower for w in ("зачем", "для чего")) \
+                and not (set(words) & {"имя", "моё", "мое", "мой", "мою", "телефон", "номер"}):
+            return SCRIPT["lpr_why_need"], "why_need_person"
 
         # Арендатор, соединили с руководителем: сначала имя, затем — кто по
         # договору аренды отвечает за электрохозяйство (звонок 1016).
@@ -3240,7 +3797,7 @@ class ScriptDialogueV2:
             return SCRIPT["lpr_confirmed_q"], "lpr_confirmed"
 
         if code == "wrong_person":
-            return SCRIPT["lpr_wrong_person"], "lpr_wrong_person"
+            return self._wrong_person(state)
 
         if code == "send_email":
             return SCRIPT["secretary_send_email"], code
@@ -3304,6 +3861,12 @@ class ScriptDialogueV2:
             or state.last_robot_text in (SCRIPT["lpr_fd_phone"], SCRIPT["lpr_far_date"])
         ):
             return SCRIPT["why_need_phone"], "why_need_phone"
+
+        # «По этой теме с вами можно переговорить?» → «Нет» (звонок 4444).
+        # Раньше робот продолжал как с ЛПР (сроки, периодичность…). По скрипту:
+        # «Подскажите, с кем тогда могу переговорить по данному вопросу?»
+        if _robot_asked_topic(state.last_robot_text) and _declines_topic(lower):
+            return self._topic_declined(state)
 
         # Кейс 4: только что задали тему-вопрос (персональное приветствие по имени).
         # Согласие → переходим к вопросу о планах; иначе обрабатываем как обычно.
@@ -3793,7 +4356,11 @@ class ScriptDialogueV2:
                 return SCRIPT["qual_step1"], "qual0→qual1"
             if code == "disagreement":
                 return SCRIPT["fallback_lpr"], "qual0_disagreement"
-            return SCRIPT["qual_step0"], "qual0_repeat"
+            reask = self._qual_reask(state, "qual0_repeat")
+            if reask:
+                return reask
+            state.qual_step = 1          # не отказались — идём дальше
+            return SCRIPT["qual_step1"], "qual0→qual1(default)"
 
         elif step == 1:
             if code == "gave_month":
@@ -3804,14 +4371,25 @@ class ScriptDialogueV2:
                 state.qual_step = 0
                 state.lpr_far_date_pending = True
                 return SCRIPT["lpr_far_date"], "qual1_far_date"
-            return SCRIPT["qual_step1"], "qual1_repeat"
+            reask = self._qual_reask(state, "qual1_repeat")
+            if reask:
+                return reask
+            state.qual_step = 2          # второй раз не переспрашиваем
+            return SCRIPT["qual_contractor_when"], "qual1→qual2(default)"
 
         elif step == 2:
             if code in ("contractor_now", "contractor_later"):
                 state.qual_contractor_later = (code == "contractor_later")
                 state.qual_step = 3
                 return SCRIPT["qual_contract"], f"qual2→qual3({code})"
-            return SCRIPT["qual_contractor_when"], "qual2_repeat"
+            reask = self._qual_reask(state, "qual2_repeat")
+            if reask:
+                return reask
+            # Второй раз не переспрашиваем (звонок 1151: робот «затроил» на
+            # этом вопросе, и ЛПР бросил трубку) — считаем, что выбор позже.
+            state.qual_contractor_later = True
+            state.qual_step = 3
+            return SCRIPT["qual_contract"], "qual2→qual3(default)"
 
         elif step == 3:
             if state.qual_platform_pending:
@@ -3827,7 +4405,10 @@ class ScriptDialogueV2:
             if code == "platform":
                 state.qual_platform_pending = True
                 return SCRIPT["qual_contract_platform"], "qual3→qual3p"
-            return SCRIPT["qual_contract"], "qual3_repeat"
+            reask = self._qual_reask(state, "qual3_repeat")
+            if reask:
+                return reask
+            return self._qual_after_contract(state, "qual3(default)")
 
         elif step == 4:
             # Кол-во зданий: один объект → сразу номер; иначе → одновременность
@@ -3870,7 +4451,11 @@ class ScriptDialogueV2:
                     SCRIPT["our_phone"] + " И подскажите всё таки, ваш прямой номер?",
                     "ask_our_number",
                 )
-            return SCRIPT["qual_step5"], "qual5_repeat"
+            reask = self._qual_reask(state, "qual5_repeat")
+            if reask:
+                return reask
+            # Номер так и не дали — связь по текущему номеру, закрываем заявку
+            return self._qual_close(state)
 
         elif step == 6:
             # Вариант 2: ждали ответ ЛПР на «...свяжемся ближе к срокам...» →
@@ -3883,6 +4468,20 @@ class ScriptDialogueV2:
             return SCRIPT["qual_step6"], "qual6_closed"
 
         return SCRIPT["fallback_lpr"], "qual_unknown"
+
+    def _qual_reask(self, state: V2SessionState, node: str) -> tuple[str, str] | None:
+        """Переспрос вопроса заявки — не больше одного раза на шаг.
+
+        Переспрашиваем ДРУГИМИ словами («Извините, не расслышала…»): точный
+        повтор считается зацикливанием, и робот уходил в «плохо слышно,
+        планируете испытания?» — вопрос совсем из другого шага.
+        Возвращает None, если на этом шаге уже переспрашивали.
+        """
+        key = f"{state.qual_step}{'p' if state.qual_platform_pending else ''}"
+        if state.qual_repeats.get(key, 0) >= 1:
+            return None
+        state.qual_repeats[key] = state.qual_repeats.get(key, 0) + 1
+        return f"Извините, не расслышала. {self._qual_current_question(state)}", node
 
     def _qual_current_question(self, state: V2SessionState) -> str:
         """Текущий вопрос заявки — чтобы вернуться к нему после встречного вопроса."""
@@ -3941,6 +4540,13 @@ class ScriptDialogueV2:
                 return text, "unknown_retry"
             level = 2
         if level == 2:
+            if state.phase == "qualification":
+                # Переспрашиваем ТЕКУЩИЙ вопрос заявки, а не «планируете
+                # испытания?» — иначе разговор откатывается назад по кругу.
+                return (
+                    f"Извините, плохо слышно. {self._qual_current_question(state)}",
+                    "unknown_clarify",
+                )
             key = "secretary_didnt_catch" if state.phase in ("secretary", "handshake") \
                 else "lpr_didnt_catch"
             return SCRIPT[key], "unknown_clarify"
@@ -4113,8 +4719,12 @@ class ScriptDialogueV2:
         if not topic:
             state.last_question_topic = ""
             return robot_text
-        # Смена фазы и «переходные» узлы — это движение по сценарию, а не круг
-        if phase_changed or node in _NO_PARAPHRASE_NODES or node.startswith("qual"):
+        # Смена фазы и «переходные» узлы — это движение по сценарию, а не круг.
+        # В приветствии ЛПР вопрос «вы отвечаете за электрохозяйство?» нельзя
+        # менять на «кто именно у вас занимается…?» — мы спрашиваем самого
+        # собеседника (звонки 4444, 1376: на перефразировку отвечали именем).
+        if phase_changed or node in _NO_PARAPHRASE_NODES or node.startswith("qual") \
+                or state.phase == "lpr_greeting":
             state.last_question_topic = topic
             return robot_text
         if topic != state.last_question_topic:
@@ -4140,7 +4750,7 @@ class ScriptDialogueV2:
             state.qual_data["phone"] = digits
         if node == "gave_name":
             name = _extract_responsible_name(user_text)
-            if name:
+            if is_valid_lpr_name(name):
                 state.qual_data["name"] = name
         # Номер собеседника, продиктованный по частям (в т.ч. прописью) —
         # копим сырую диктовку, чтобы оператор увидел контакт целиком. Пишем
@@ -4160,6 +4770,8 @@ class ScriptDialogueV2:
         # переспрашивать «кто у вас отвечает за электрохозяйство».
         if node in ("not_present", "secretary_not_present") and state.phase == "secretary":
             state.secretary_absent_pending = True
+        if node in ("not_present", "secretary_not_present", "call_back"):
+            state.responsible_absent = True
         # Соединить отказались / ответственного нет на месте — повторно просить
         # «соедините» бессмысленно
         if node in ("not_present", "secretary_not_present", "cant_connect", "wont_connect",
@@ -4348,7 +4960,7 @@ class ScriptDialogueV2:
                 return SCRIPT["fallback_lpr"], "lpr_confirmed_direct"
             return SCRIPT["lpr_confirmed_q"], "lpr_confirmed"
         if code == "wrong_person":
-            return SCRIPT["lpr_wrong_person"], "lpr_wrong_person"
+            return self._wrong_person(state)
         if code == "send_email":
             return SCRIPT["secretary_send_email"], code
         if code == "want_to_offer":
