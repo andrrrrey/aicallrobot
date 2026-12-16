@@ -1897,3 +1897,11 @@ def test_name_questions_also_ask_position():
     for key in ("secretary_cant_connect_contact", "secretary_not_present",
                 "secretary_number_ask_name"):
         assert "по должности" in SCRIPT[key], key
+
+
+def test_boss_no_connect_asks_mobile_not_email():
+    from app.services.script_dialogue_v2 import _robot_asked_their_number
+    text = SCRIPT["secretary_boss_email_name"].lower()
+    assert "почт" not in text and "сотов" in text
+    # Продиктованный в ответ номер записываем, а не принимаем за что-то иное
+    assert _robot_asked_their_number(SCRIPT["secretary_boss_email_name"])

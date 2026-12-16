@@ -1288,6 +1288,7 @@ def _robot_asked_their_number(last_robot: str) -> bool:
         "можете продиктовать", "продиктуйте", "прямой номер", "номер ответственн",
         "его прямой номер", "по какому номеру", "номер телефона для связи",
         "по которому с ним связаться", "номер для связи", "по какому номеру вам",
+        "сотовый номер", "прямой сотовый",
     ))
 
 
@@ -3070,7 +3071,7 @@ class ScriptDialogueV2:
             return SCRIPT["secretary_boss_need_responsible"], "boss_need_responsible"
 
         # boss_no_connect шаг 3: ждали контакт. Дали номер → закрываем,
-        # иначе (отказ передать) — просим прямую почту и имя ответственного
+        # иначе (отказ передать) — просим прямой сотовый и имя ответственного
         if state.secretary_boss_contact_asked:
             state.secretary_boss_contact_asked = False
             if any(ch.isdigit() for ch in user_text):
