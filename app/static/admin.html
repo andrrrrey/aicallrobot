@@ -521,7 +521,7 @@ if (location.pathname.replace(/\/+$/, '') === '/test') {
 <div id="panel-dialer" class="container" style="display:none">
   <div class="card">
     <h2>📟 Лимиты одновременных звонков</h2>
-    <p class="desc">Сколько линий робот занимает параллельно. У транка <b>t2</b> (мобильные/межгород, физическая SIM/GSM-шлюз) обычно всего 1 канал — больше одного одновременного звонка с одной симки быть не может. У местного транка («Телезон») каналов больше.</p>
+    <p class="desc">Сколько линий робот занимает параллельно. У транка <b>t2</b> (мобильные/межгород, физическая SIM/GSM-шлюз) — 1 канал на каждую сим-карту: ставьте число установленных сим-карт. У местного транка («Телезон») каналов больше. Одновременных звонков всё равно не будет больше, чем внутренних номеров робота на АТС (один номер — один звонок).</p>
     <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:flex-end;">
       <div>
         <label style="font-size:12px;color:var(--text2);">Глобальный лимит</label><br>
@@ -529,7 +529,7 @@ if (location.pathname.replace(/\/+$/, '') === '/test') {
       </div>
       <div>
         <label style="font-size:12px;color:var(--text2);">Маршрут t2 (SIM/GSM)</label><br>
-        <input id="dsRouteT2" type="number" min="0" step="1" title="Обычно 1 — одна симка = одна линия" style="width:90px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);color:var(--text);">
+        <input id="dsRouteT2" type="number" min="0" step="1" title="Число сим-карт: одна симка = одна линия" style="width:90px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);color:var(--text);">
       </div>
       <div>
         <label style="font-size:12px;color:var(--text2);">Маршрут local (Телезон)</label><br>
@@ -1133,7 +1133,10 @@ async function loadCampaigns() {
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div><b>#${c.id} ${escHtml(c.name)}</b>
               <span style="font-size:12px;color:var(--text2);"> · ${c.algo_version} · ${c.status}</span></div>
-            <div style="display:flex;gap:8px;align-items:center;">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <label style="font-size:12px;color:var(--text2);" title="Сколько звонков кампания ведёт одновременно. 0 = глобальный лимит">Линий:
+                <input type="number" min="0" max="50" value="${c.max_concurrent || 0}" onchange="setCampaignLimit(${c.id}, this)"
+                  style="width:52px;padding:5px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);color:var(--text);"></label>
               <button class="btn btn-sm btn-outline" onclick="openCampaignStats(${c.id}, '${escHtml(c.name).replace(/'/g, "\\'")}')">📊 Статистика</button>
               <label class="btn btn-sm btn-outline" style="cursor:pointer;">⬆ База
                 <input type="file" accept=".csv,.xls,.xlsx" style="display:none"
@@ -1229,8 +1232,14 @@ async function refreshTelephonyStatus() {
       banner.style.background = 'rgba(52,211,153,0.10)';
       banner.style.border = '1px solid rgba(52,211,153,0.30)';
       dot.style.background = 'var(--green)';
-      msg.innerHTML = 'Телефония активна: робот зарегистрирован на АТС (' +
-        s.sip_extension + '@' + s.sip_server + ').';
+      const lines = s.lines || [];
+      msg.innerHTML = lines.length > 1
+        ? 'Телефония активна (' + s.sip_server + '). Линии: ' + lines.map(l =>
+            '<b>' + escHtml(l.extension) + '</b> — ' +
+            (l.busy ? 'звонок' : l.registered ? 'свободна' : '<span style="color:var(--red);">не зарегистрирована</span>')
+          ).join(' · ')
+        : 'Телефония активна: робот зарегистрирован на АТС (' +
+          s.sip_extension + '@' + s.sip_server + ').';
     } else {
       banner.style.display = 'flex';
       banner.style.background = 'rgba(248,113,113,0.10)';
@@ -1238,12 +1247,24 @@ async function refreshTelephonyStatus() {
       dot.style.background = 'var(--red)';
       msg.innerHTML = '<b>Телефония недоступна:</b> SIP-агент не зарегистрирован на АТС ' +
         '(' + s.sip_extension + '@' + s.sip_server + '). Обычно причина — не поднят ' +
-        'VPN-туннель. Запущенные кампании будут копить «Перезвон» вместо звонков.';
+        'VPN-туннель. Запущенные кампании ждут восстановления связи.';
     }
   } catch (e) {
     // сеть/сервер недоступны — не показываем ложную тревогу
     banner.style.display = 'none';
   }
+}
+
+async function setCampaignLimit(id, input) {
+  try {
+    const res = await fetch('/api/v1/campaigns/' + id, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ max_concurrent: parseInt(input.value) || 0 }),
+    });
+    if (!res.ok) throw new Error(res.status === 422 ? 'допустимо от 0 до 50' : (await res.json()).detail);
+    showToast('Лимит кампании сохранён');
+  } catch (e) { showToast('Ошибка: ' + e.message, 'error'); }
+  loadCampaigns();
 }
 
 async function stopCampaign(id) {

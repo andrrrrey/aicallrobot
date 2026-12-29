@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from loguru import logger
 
 from app.services.tts import TTSService
@@ -896,6 +896,20 @@ async def hangup_current_calls(campaign_id: int):
     return {"campaign_id": campaign_id, "dropped": dropped}
 
 
+class CampaignUpdate(BaseModel):
+    max_concurrent: int = Field(ge=0, le=50)
+
+
+@router.patch("/api/v1/campaigns/{campaign_id}")
+async def update_campaign(campaign_id: int, req: CampaignUpdate):
+    """Изменить лимит одновременных звонков кампании (действует и на запущенную)."""
+    from app.services import campaign_service
+    ok = await campaign_service.set_campaign_max_concurrent(campaign_id, req.max_concurrent)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Кампания не найдена")
+    return {"campaign_id": campaign_id, "max_concurrent": req.max_concurrent}
+
+
 @router.delete("/api/v1/campaigns/{campaign_id}")
 async def delete_campaign(campaign_id: int):
     """Удалить кампанию вместе со всеми её клиентами.
@@ -931,12 +945,13 @@ async def telephony_status():
     ready = bool(getattr(sip_agent, "ready", False))
     return {
         "ready": ready,
-        "configured": bool(s.sip_server and s.sip_extension),
+        "configured": bool(s.sip_server and s.sip_accounts),
         "registered": bool(getattr(sip_agent, "_registered", ready)),
         "started": bool(getattr(sip_agent, "_started", False)),
         "backend": s.sip_backend,
         "sip_server": s.sip_server,
         "sip_extension": s.sip_extension,
+        "lines": sip_agent.lines_status() if hasattr(sip_agent, "lines_status") else [],
     }
 
 
@@ -993,6 +1008,7 @@ async def test_call(req: TestCallRequest):
             "busy": "Занято",
             "no_answer": "Абонент не ответил",
             "failed": "Отклонено АТС/оператором",
+            "no_line": "Все линии заняты, попробуйте позже",
         }
         try:
             result = await sip_agent.originate(

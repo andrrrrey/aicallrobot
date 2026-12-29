@@ -24,6 +24,9 @@ import asyncio
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
 
 from loguru import logger
 
@@ -48,7 +51,20 @@ _ANSWER_TIMEOUT = 60.0
 _MAX_CALL_SECONDS = 600.0
 # Сколько ждать, пока доиграет уже сгенерированный звук, прежде чем класть трубку.
 _PLAYBACK_DRAIN_SEC = 20.0
+# Сколько ждать подтверждения разъединения, прежде чем отдать линию под новый звонок.
+_RELEASE_WAIT_SEC = 3.0
 _IN_QUEUE_MAX = 200   # ~4 c аудио; защита от разрастания при долгой обработке
+
+
+@dataclass
+class _Line:
+    """SIP-линия: один экстеншен на АТС = не более одного вызова одновременно."""
+    extension: str
+    password: str
+    account: Any = None
+    registered: bool = False
+    busy: bool = False
+    last_used: float = 0.0
 
 
 def _to_bytes(buf) -> bytes:
@@ -125,6 +141,7 @@ if PJSUA2_AVAILABLE:
             super().__init__(acc)
             self.agent = agent
             self.call_id = call_id
+            self.placed = False   # INVITE ушёл на АТС
             self.answered = threading.Event()
             self.disconnected = threading.Event()
             self.port: "_AudioBridgePort | None" = None
@@ -178,17 +195,18 @@ if PJSUA2_AVAILABLE:
                     self.port.startTransmit(am)
 
     class _Account(pj.Account):
-        def __init__(self, agent: "PjsuaAgent"):
+        def __init__(self, line: _Line):
             super().__init__()
-            self.agent = agent
+            self.line = line
 
         def onRegState(self, prm):
             try:
-                self.agent._registered = (prm.code // 100 == 2) and self.getInfo().regIsActive
+                self.line.registered = (prm.code // 100 == 2) and self.getInfo().regIsActive
             except Exception:
-                self.agent._registered = False
-            logger.info(f"pjsua2 регистрация: code={getattr(prm, 'code', '?')} "
-                        f"reg_active={self.agent._registered}")
+                self.line.registered = False
+            logger.info(f"pjsua2 регистрация {self.line.extension}: "
+                        f"code={getattr(prm, 'code', '?')} "
+                        f"reg_active={self.line.registered}")
 
 
 class PjsuaAgent:
@@ -196,10 +214,13 @@ class PjsuaAgent:
 
     def __init__(self):
         self._ep = None
-        self._acc = None
+        self._lines: list[_Line] = []
+        self._lines_lock = threading.Lock()
+        # Свой пул: звонок держит поток до конца разговора и не должен отбирать
+        # потоки у остальных задач (база знаний, правки скрипта).
+        self._executor: ThreadPoolExecutor | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
-        self._registered = False
         self._active = 0
         self._active_lock = threading.Lock()
         # Активные драйверы разговоров по call_id — для внешнего сброса звонка.
@@ -227,7 +248,8 @@ class PjsuaAgent:
             logger.warning("pjsua-агент не запущен: pjsua2 недоступен в образе")
             return
         settings = get_settings()
-        if not settings.sip_server or not settings.sip_extension:
+        accounts = settings.sip_accounts
+        if not settings.sip_server or not accounts:
             logger.info("pjsua-агент не сконфигурирован (sip_server/sip_extension пусты) — пропуск")
             return
         self._loop = loop
@@ -254,36 +276,91 @@ class PjsuaAgent:
                 pass
             self._ep = ep
 
-            acc_cfg = pj.AccountConfig()
-            acc_cfg.idUri = f"sip:{settings.sip_extension}@{settings.sip_server}"
-            acc_cfg.regConfig.registrarUri = f"sip:{settings.sip_server}"
-            cred = pj.AuthCredInfo("digest", "*", settings.sip_extension, 0, settings.sip_password)
-            acc_cfg.sipConfig.authCreds.append(cred)
-            self._acc = _Account(self)
-            self._acc.create(acc_cfg)
+            for ext, password in accounts:
+                line = _Line(ext, password)
+                try:
+                    self._create_account(line, settings.sip_server)
+                except Exception as e:
+                    # Ошибка одной учётки не должна отключать остальные линии.
+                    logger.error(f"pjsua-агент: не удалось создать линию {ext}: {e}")
+                self._lines.append(line)
+            self._executor = ThreadPoolExecutor(
+                max_workers=len(self._lines), thread_name_prefix="sip-call",
+            )
             self._started = True
             logger.info(
-                f"pjsua-агент запущен: {settings.sip_extension}@{settings.sip_server} "
+                f"pjsua-агент запущен: {', '.join(ln.extension for ln in self._lines)}"
+                f"@{settings.sip_server} "
                 f"(myIP={settings.sip_local_ip or 'auto'}), ждём регистрацию…"
             )
         except Exception as e:
             logger.error(f"pjsua-агент: ошибка инициализации: {e}")
             self._started = False
 
+    @staticmethod
+    def _create_account(line: _Line, server: str):
+        acc_cfg = pj.AccountConfig()
+        acc_cfg.idUri = f"sip:{line.extension}@{server}"
+        acc_cfg.regConfig.registrarUri = f"sip:{server}"
+        cred = pj.AuthCredInfo("digest", "*", line.extension, 0, line.password)
+        acc_cfg.sipConfig.authCreds.append(cred)
+        line.account = _Account(line)
+        line.account.create(acc_cfg)
+
     def stop(self):
         self._started = False
-        self._registered = False
         try:
             if self._ep is not None:
                 self._ep.libDestroy()
         except Exception as e:
             logger.warning(f"pjsua-агент: ошибка остановки: {e}")
         self._ep = None
-        self._acc = None
+        self._lines = []
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
+
+    # --- Линии ---
+
+    @property
+    def _registered(self) -> bool:
+        return any(ln.registered for ln in self._lines)
 
     @property
     def ready(self) -> bool:
+        """Готов ли робот звонить: зарегистрирована хотя бы одна линия."""
         return self._started and self._registered
+
+    @property
+    def lines_ready(self) -> int:
+        """Сколько линий зарегистрировано (включая занятые разговором)."""
+        return sum(ln.registered for ln in self._lines) if self._started else 0
+
+    @property
+    def lines_busy(self) -> int:
+        return sum(ln.busy for ln in self._lines)
+
+    def lines_status(self) -> list[dict]:
+        return [
+            {"extension": ln.extension, "registered": ln.registered, "busy": ln.busy}
+            for ln in self._lines
+        ]
+
+    def _acquire_line(self) -> _Line | None:
+        """Занимает свободную линию; из нескольких — ту, что дольше отдыхала
+        (равномерная нагрузка на сим-карты)."""
+        with self._lines_lock:
+            free = [ln for ln in self._lines if ln.registered and not ln.busy]
+            if not self._started or not free:
+                return None
+            line = min(free, key=lambda ln: ln.last_used)
+            line.busy = True
+            return line
+
+    def _release_line(self, line: _Line):
+        with self._lines_lock:
+            line.busy = False
+            line.last_used = time.time()
 
     def _register_thread(self):
         """Регистрирует текущий (внешний) поток в pjsua2, если нужно."""
@@ -297,20 +374,45 @@ class PjsuaAgent:
 
     async def originate(self, call_id: str, session, scenario, number: str,
                         greeting: str = "", voice_config: dict | None = None) -> CallResult:
-        if not self.ready:
-            return CallResult(status="failed")
+        line = self._acquire_line()
+        if line is None:
+            return CallResult(status="no_line", reason="нет свободной SIP-линии")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self._place_and_run, call_id, session, scenario, number, greeting,
-            voice_config or {},
-        )
+        try:
+            future = self._executor.submit(
+                self._place_and_run, line, call_id, session, scenario, number, greeting,
+                voice_config or {},
+            )
+        except Exception:
+            self._release_line(line)
+            raise
+        # Линию освобождает поток звонка, а не эта корутина: при её отмене
+        # разговор ещё продолжается, и отдавать линию новому вызову нельзя.
+        return await asyncio.wrap_future(future, loop=loop)
 
-    def _place_and_run(self, call_id, session, scenario, number, greeting, voice_config) -> CallResult:
-        self._register_thread()
-        call = _Call(self._acc, self, call_id)
+    def _place_and_run(self, line, call_id, session, scenario, number, greeting,
+                       voice_config) -> CallResult:
+        call = None
+        try:
+            self._register_thread()
+            call = _Call(line.account, self, call_id)
+            logger.info(f"Call {call_id}: набор {number} с линии {line.extension}")
+            return self._dial_and_talk(
+                call, call_id, session, scenario, number, greeting, voice_config,
+            )
+        finally:
+            # АТС держит один вызов на экстеншен: ждём, пока прежний реально закроется.
+            if call is not None and call.placed:
+                self._safe_hangup(call)
+                call.disconnected.wait(timeout=_RELEASE_WAIT_SEC)
+            self._release_line(line)
+
+    def _dial_and_talk(self, call, call_id, session, scenario, number, greeting,
+                       voice_config) -> CallResult:
         dst = f"sip:{number}@{get_settings().sip_server}"
         try:
             call.makeCall(dst, pj.CallOpParam(True))
+            call.placed = True
         except Exception as e:
             logger.error(f"pjsua makeCall failed for {number}: {e}")
             return CallResult(status="failed", reason=f"makeCall: {e}")
@@ -443,6 +545,8 @@ class PjsuaAgent:
         time.sleep(0.2)
 
     def _safe_hangup(self, call):
+        if call.disconnected.is_set():
+            return
         try:
             call.hangup(pj.CallOpParam(True))
         except Exception:
