@@ -52,6 +52,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"SIP-агент не запущен: {e}")
 
+    # Продолжаем кампании, которые шли до перезапуска (набор начнётся сам, как
+    # только зарегистрируется SIP-линия)
+    try:
+        from app.services.dialer import dialer
+        await dialer.resume()
+    except Exception as e:
+        logger.warning(f"Не удалось продолжить кампании после перезапуска: {e}")
+
     yield
 
     # Shutdown

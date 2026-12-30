@@ -1,7 +1,10 @@
 """Диалер: фоновый обзвон клиентов из кампаний через АТС заказчика.
 
 Соблюдает лимиты одновременных соединений **по маршруту** (у транка t2 — 1 линия,
-у «Телезона» на местные — до 30) и общий лимит ``max_concurrent_calls``. На
+у «Телезона» на местные — до 30), общий лимит ``max_concurrent_calls`` и число
+зарегистрированных SIP-линий (один внутренний номер АТС = один вызов). Свободная
+линия достаётся кампании с наименьшим числом текущих звонков, а при равенстве —
+той, что дольше ждала, поэтому несколько баз обзваниваются параллельно. На
 неответ/занято планирует перезвон с возрастающей паузой до ``max_retries``.
 
 Антиспам-темп (чтобы оператор не принял поток за спам и не заблокировал линию):
@@ -72,6 +75,10 @@ class Dialer:
         self._active_by_route: dict[str, int] = {}
         # Активные звонки по кампании — для per-campaign лимита одновременных звонков
         self._active_by_campaign: dict[int, int] = {}
+        # Очерёдность: порядковый номер последнего набора кампании и пары
+        # (кампания, маршрут) — чем меньше, тем раньше следующая очередь.
+        self._dial_seq = 0
+        self._last_seq: dict[int | tuple[int, str], int] = {}
         # Антиспам-темп: когда маршруту разрешён следующий набор (epoch, сек)
         self._next_dial_at: dict[str, float] = {}
         # Счётчик набранных за МСК-сутки номеров по маршруту (для дневного лимита)
@@ -108,6 +115,17 @@ class Dialer:
     def _active_total(self) -> int:
         return sum(self._active_by_route.values())
 
+    def _sip_free(self) -> int:
+        """Сколько SIP-линий свободно для новых наборов.
+
+        ``max`` учитывает обе стороны: звонки диалера, ещё не занявшие линию, и
+        тестовые звонки, о которых диалер не знает.
+        """
+        ready = getattr(sip_agent, "lines_ready", None)
+        if ready is None:  # запасной бэкенд pyVoIP линии не считает
+            return _UNLIMITED
+        return ready - max(self._active_total(), sip_agent.lines_busy)
+
     def _maybe_reset_daily(self, now: float):
         """Сбрасывает дневные счётчики маршрутов при смене МСК-суток."""
         today = datetime.fromtimestamp(now, MSK_TZ).strftime("%Y-%m-%d")
@@ -122,6 +140,18 @@ class Dialer:
         self._running_campaigns.add(campaign_id)
         self._ensure_loop()
         logger.info(f"Dialer: кампания {campaign_id} запущена")
+
+    async def resume(self):
+        """Продолжает обзвон после перезапуска приложения."""
+        campaign_ids, clients = await campaign_service.recover_after_restart(
+            retry_at=time.time() + dialer_settings.retry_backoff_base,
+        )
+        if clients:
+            logger.info(f"Dialer: прерванных рестартом звонков возвращено в очередь: {clients}")
+        if campaign_ids:
+            self._running_campaigns.update(campaign_ids)
+            self._ensure_loop()
+            logger.info(f"Dialer: продолжаем кампании после рестарта: {campaign_ids}")
 
     async def stop_campaign(self, campaign_id: int):
         self._running_campaigns.discard(campaign_id)
@@ -144,24 +174,54 @@ class Dialer:
         logger.info("Dialer loop started")
         try:
             while not self._stop.is_set():
-                for campaign_id in list(self._running_campaigns):
-                    try:
-                        await self._tick_campaign(campaign_id)
-                    except Exception as e:
-                        logger.error(f"Dialer tick failed (campaign {campaign_id}): {e}")
+                await self._tick()
                 await asyncio.sleep(dialer_settings.poll_interval)
         except asyncio.CancelledError:
             pass
         finally:
             logger.info("Dialer loop stopped")
 
-    async def _tick_campaign(self, campaign_id: int):
+    def _queue(self) -> list[tuple[int, str]]:
+        """Пары (кампания, маршрут) в порядке очереди на следующий набор."""
+        pairs = [
+            (cid, route)
+            for cid in self._running_campaigns
+            for route in (Route.LOCAL.value, Route.T2.value)
+        ]
+        return sorted(pairs, key=lambda p: (
+            self._active_by_campaign.get(p[0], 0),
+            self._last_seq.get(p[0], 0),
+            self._last_seq.get(p, 0),
+            p,
+        ))
+
+    async def _tick(self):
+        """Раздаёт свободные линии по одной, пересчитывая очередь после каждого набора."""
+        skip: set[tuple[int, str]] = set()
+        while not self._stop.is_set():
+            for pair in self._queue():
+                if pair in skip:
+                    continue
+                try:
+                    dialed = await self._tick_campaign(*pair)
+                except Exception as e:
+                    logger.error(f"Dialer tick failed (campaign {pair[0]}): {e}")
+                    dialed = False
+                if dialed:
+                    break
+                skip.add(pair)
+            else:
+                return
+
+    async def _tick_campaign(self, campaign_id: int, route: str) -> bool:
+        """Набирает одного клиента кампании на маршруте. ``False`` — сейчас нельзя
+        или некого."""
         camp = await campaign_service.get_campaign(campaign_id)
         if not camp or camp.status != CampaignStatus.RUNNING.value:
             self._running_campaigns.discard(campaign_id)
-            return
+            return False
         if not self._in_call_window(camp):
-            return
+            return False
 
         voice_config = _safe_json(camp.voice_config)
         now = time.time()
@@ -170,49 +230,42 @@ class Dialer:
         camp_limit = camp.max_concurrent if camp.max_concurrent and camp.max_concurrent > 0 \
             else dialer_settings.max_concurrent_calls
 
-        # Антиспам-темп: при min_interval > 0 набираем по одному номеру за раз на
-        # маршрут, выдерживая паузу + jitter между инициациями.
+        # Антиспам-темп: при min_interval > 0 выдерживаем паузу + jitter между
+        # наборами на маршруте (общую для всех кампаний).
         min_interval = dialer_settings.min_interval_sec
-        pacing = min_interval > 0
         daily_limit = dialer_settings.daily_limit_per_route
 
-        # По каждому маршруту берём столько клиентов, сколько позволяет лимит
-        for route in (Route.LOCAL.value, Route.T2.value):
-            claimed: list[dict] = []
-            async with self._lock:
-                self._maybe_reset_daily(now)
+        async with self._lock:
+            self._maybe_reset_daily(now)
 
-                # Пауза между наборами на маршруте ещё не истекла — пропускаем
-                if pacing and now < self._next_dial_at.get(route, 0.0):
-                    continue
+            # Пауза между наборами на маршруте ещё не истекла — пропускаем
+            if min_interval > 0 and now < self._next_dial_at.get(route, 0.0):
+                return False
 
-                # Дневной бюджет маршрута
-                daily_left = _UNLIMITED if daily_limit <= 0 \
-                    else daily_limit - self._daily_count.get(route, 0)
-                if daily_left <= 0:
-                    continue
+            # Дневной бюджет маршрута
+            daily_left = _UNLIMITED if daily_limit <= 0 \
+                else daily_limit - self._daily_count.get(route, 0)
+            route_free = self._route_limit(route) - self._active_by_route.get(route, 0)
+            global_free = dialer_settings.max_concurrent_calls - self._active_total()
+            camp_free = camp_limit - self._active_by_campaign.get(campaign_id, 0)
+            if min(route_free, global_free, camp_free, daily_left, self._sip_free()) <= 0:
+                return False
 
-                route_free = self._route_limit(route) - self._active_by_route.get(route, 0)
-                global_free = dialer_settings.max_concurrent_calls - self._active_total()
-                camp_free = camp_limit - self._active_by_campaign.get(campaign_id, 0)
-                slots = max(0, min(route_free, global_free, camp_free, daily_left))
-                if pacing:
-                    slots = min(slots, 1)  # по одному набору за интервал
-                if slots <= 0:
-                    continue
+            claimed = await campaign_service.claim_due_clients(campaign_id, 1, route=route)
+            if not claimed:
+                return False
+            self._active_by_route[route] = self._active_by_route.get(route, 0) + 1
+            self._active_by_campaign[campaign_id] = \
+                self._active_by_campaign.get(campaign_id, 0) + 1
+            self._daily_count[route] = self._daily_count.get(route, 0) + 1
+            self._dial_seq += 1
+            self._last_seq[campaign_id] = self._last_seq[(campaign_id, route)] = self._dial_seq
+            if min_interval > 0:
+                self._next_dial_at[route] = \
+                    now + min_interval + random.uniform(0, dialer_settings.jitter_sec)
 
-                claimed = await campaign_service.claim_due_clients(campaign_id, slots, route=route)
-                n = len(claimed)
-                self._active_by_route[route] = self._active_by_route.get(route, 0) + n
-                self._active_by_campaign[campaign_id] = \
-                    self._active_by_campaign.get(campaign_id, 0) + n
-                self._daily_count[route] = self._daily_count.get(route, 0) + n
-                if pacing and n > 0:
-                    self._next_dial_at[route] = \
-                        now + min_interval + random.uniform(0, dialer_settings.jitter_sec)
-
-            for client in claimed:
-                asyncio.create_task(self._dial_client(camp, client, voice_config))
+        asyncio.create_task(self._dial_client(camp, claimed[0], voice_config))
+        return True
 
     def _in_call_window(self, camp) -> bool:
         """Проверяет, попадает ли текущее московское время в окно обзвона.
@@ -243,8 +296,8 @@ class Dialer:
             # Cooldown: не набираем один и тот же номер чаще заданного интервала
             # (страховка от повторного «долбления» через несколько кампаний/баз).
             cooldown = dialer_settings.number_cooldown_sec
+            key, last = re.sub(r"\D", "", phone), 0.0
             if cooldown > 0:
-                key = re.sub(r"\D", "", phone)
                 last = self._last_dial_by_number.get(key, 0.0)
                 now = time.time()
                 if key and now - last < cooldown:
@@ -283,6 +336,16 @@ class Dialer:
                 greeting=greeting,
                 voice_config=voice_config,
             )
+
+            if result.status == "no_line":
+                # Набора не было (линию занял тестовый звонок или пропала
+                # регистрация) — возвращаем клиента в очередь без потери попытки.
+                if cooldown > 0:
+                    self._last_dial_by_number[key] = last
+                registry.call_manager.active_calls.pop(session.call_id, None)
+                await campaign_service.release_client(client_id)
+                logger.info(f"Client {client_id}: нет свободной SIP-линии → назад в очередь")
+                return
 
             await self._record_result(client_id, session.call_id, result, camp)
         except Exception as e:

@@ -406,6 +406,42 @@ async def set_campaign_status(campaign_id: int, status: CampaignStatus):
         )
 
 
+async def set_campaign_max_concurrent(campaign_id: int, max_concurrent: int) -> bool:
+    """Меняет лимит одновременных звонков кампании (0 = глобальный лимит)."""
+    async with session_scope() as s:
+        res = await s.execute(
+            update(Campaign).where(Campaign.id == campaign_id)
+            .values(max_concurrent=max_concurrent)
+        )
+        return res.rowcount > 0
+
+
+async def recover_after_restart(retry_at: float) -> tuple[list[int], int]:
+    """Приводит БД в порядок после рестарта: звонков в этот момент быть не может,
+    поэтому зависшие в ``calling`` клиенты уходят на перезвон в ``retry_at``.
+
+    Возвращает (id запущенных кампаний, число возвращённых клиентов).
+    """
+    async with session_scope() as s:
+        res = await s.execute(
+            update(Client).where(Client.status == ClientStatus.CALLING.value)
+            .values(status=ClientStatus.CALLBACK.value, next_attempt_at=retry_at)
+        )
+        ids = (await s.execute(
+            select(Campaign.id).where(Campaign.status == CampaignStatus.RUNNING.value)
+        )).scalars().all()
+        return list(ids), res.rowcount
+
+
+async def release_client(client_id: int):
+    """Возвращает взятого в работу клиента в очередь: набора не было, попытка не тратится."""
+    async with session_scope() as s:
+        c = await s.get(Client, client_id)
+        if c is not None:
+            c.status = ClientStatus.PENDING.value
+            c.attempts = max(0, c.attempts - 1)
+
+
 async def delete_campaign(campaign_id: int) -> bool:
     """Удаляет кампанию вместе со всеми её клиентами (cascade delete-orphan)."""
     async with session_scope() as s:

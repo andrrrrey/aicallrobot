@@ -127,6 +127,15 @@ class Settings(BaseSettings):
     sip_server: str = ""           # адрес Asterisk (через VPN-туннель), напр. 192.168.0.110
     sip_extension: str = ""        # логин экстеншена
     sip_password: str = ""
+    # Дополнительные экстеншены: АТС пропускает через один внутренний номер только
+    # один вызов, поэтому каждый параллельный звонок требует своего номера.
+    # Потолок в 4 линии задан сборкой PJSIP (PJSUA_MAX_CALLS=4).
+    sip_extension_2: str = ""
+    sip_password_2: str = ""
+    sip_extension_3: str = ""
+    sip_password_3: str = ""
+    sip_extension_4: str = ""
+    sip_password_4: str = ""
     sip_context: str = ""          # контекст (если требуется)
     sip_codec: str = "pcma"        # G.711 alaw
     sip_local_ip: str = ""         # IP, который pyVoIP анонсирует для RTP (за Docker/VPN)
@@ -172,6 +181,22 @@ class Settings(BaseSettings):
     # Cooldown на конкретный номер: не набирать один и тот же номер чаще, чем раз
     # в N часов (страховка от повторного «долбления»). 0 = выключено.
     dial_number_cooldown_hours: float = 24.0
+
+    @property
+    def sip_accounts(self) -> list[tuple[str, str]]:
+        """Заполненные SIP-учётки (экстеншен, пароль) без повторов."""
+        pairs = (
+            (self.sip_extension, self.sip_password),
+            (self.sip_extension_2, self.sip_password_2),
+            (self.sip_extension_3, self.sip_password_3),
+            (self.sip_extension_4, self.sip_password_4),
+        )
+        accounts: dict[str, str] = {}
+        for ext, password in pairs:
+            ext = ext.strip()
+            if ext and ext not in accounts:
+                accounts[ext] = password
+        return list(accounts.items())
 
     class Config:
         env_file = ".env"

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 @dataclass
 class CallResult:
-    status: str                       # answered / no_answer / busy / failed
+    status: str                       # answered / no_answer / busy / failed / no_line
     client_status: str = "unknown"    # квалификация после разговора
     summary: str = ""
     duration: float = 0.0
